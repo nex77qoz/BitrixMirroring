@@ -6,7 +6,7 @@ import logging
 import os
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import APIRouter, FastAPI, HTTPException, Request
 from telegram import Update
 from telegram.ext import AIORateLimiter, Application, CallbackQueryHandler, CommandHandler, MessageHandler, MessageReactionHandler, filters
 from telegram.request import HTTPXRequest
@@ -16,7 +16,11 @@ from bitrix_client import BitrixClient
 from handlers import cmd_clear, cmd_connect, cmd_disconnect, cmd_start, cmd_whereami, on_admin_callback, on_edited_message, on_message, on_message_reaction, on_private_admin_message
 from mirror_service import MirrorService
 from mirror_state_store import MirrorStateStore
-from settings import Settings
+from personal_handlers import CALLBACK_PREFIX, on_personal_callback, on_personal_menu, on_personal_message
+from personal_handlers import on_start as on_personal_start
+from personal_runtime import CALLBACK_PATH, PersonalCallbackAccessFilter, PersonalRuntime, PersonalSettings
+from settings import Settings, _parse_bool
+from secondary_portal import SecondaryPortal, secondary_settings
 
 
 def _configure_logging() -> None:
@@ -31,7 +35,10 @@ def _allowed_updates() -> list[str]:
     return [Update.MESSAGE, Update.EDITED_MESSAGE, Update.MESSAGE_REACTION, Update.CALLBACK_QUERY]
 
 
-def _build_application(settings: Settings, bitrix: BitrixClient, mirror: MirrorService, *, with_callbacks: bool) -> Application:
+def _build_application(
+    settings: Settings, bitrix: BitrixClient | None, mirror: MirrorService | None, *,
+    with_callbacks: bool, personal_config: PersonalSettings | None = None,
+) -> Application:
     telegram_request = HTTPXRequest(
         proxy=settings.socks5_proxy_url,
         connect_timeout=settings.request_timeout_seconds,
@@ -69,7 +76,18 @@ def _build_application(settings: Settings, bitrix: BitrixClient, mirror: MirrorS
     application.bot_data["bitrix_client"] = bitrix
     application.bot_data["mirror_service"] = mirror
 
-    application.add_handler(CommandHandler("start", cmd_start))
+    if personal_config is not None:
+        application.bot_data["personal_runtime"] = PersonalRuntime(personal_config, settings, application.bot)
+        application.add_handler(CommandHandler("personal", on_personal_menu, filters=filters.ChatType.PRIVATE))
+        application.add_handler(CallbackQueryHandler(on_personal_callback, pattern=f"^{CALLBACK_PREFIX}"))
+        application.add_handler(MessageHandler(
+            filters.ChatType.PRIVATE & (filters.TEXT | filters.ATTACHMENT) & ~filters.COMMAND,
+            on_personal_message,
+        ), group=-1)
+    if mirror is None:
+        application.add_handler(CommandHandler("start", on_personal_menu, filters=filters.ChatType.PRIVATE))
+        return application
+    application.add_handler(CommandHandler("start", on_personal_start if personal_config else cmd_start))
     application.add_handler(CommandHandler("whereami", cmd_whereami))
     application.add_handler(CommandHandler("connect", cmd_connect))
     application.add_handler(CommandHandler("disconnect", cmd_disconnect))
@@ -82,8 +100,10 @@ def _build_application(settings: Settings, bitrix: BitrixClient, mirror: MirrorS
     return application
 
 
-def _build_http_app(settings: Settings, application: Application, mirror: MirrorService) -> FastAPI:
+def _build_http_app(settings: Settings, application: Application, mirror: MirrorService | None) -> FastAPI:
     app = FastAPI()
+    if (personal := application.bot_data.get("personal_runtime")) is not None:
+        app.add_api_route(CALLBACK_PATH, personal.oauth_callback, methods=["GET"], include_in_schema=False)
 
     @app.get("/health")
     async def health() -> dict[str, object]:
@@ -92,9 +112,11 @@ def _build_http_app(settings: Settings, application: Application, mirror: Mirror
             "ok": True,
             "telegram_webhook_enabled": settings.telegram_webhook_enabled,
             "bitrix_webhook_bridge_enabled": settings.bitrix_webhook_bridge_enabled,
-            "forwarding_enabled": mirror.is_forwarding_enabled(),
+            "forwarding_enabled": mirror.is_forwarding_enabled() if mirror is not None else False,
             "telegram_webhook_status": webhook_status,
         }
+
+    legacy_routes = APIRouter()
 
     def _verify_internal_secret(request: Request) -> None:
         expected_secret = settings.mirror_internal_webhook_secret or ""
@@ -104,12 +126,21 @@ def _build_http_app(settings: Settings, application: Application, mirror: Mirror
         if expected_secret != provided_secret:
             raise HTTPException(status_code=403, detail="Forbidden")
 
-    @app.get("/internal/forwarding")
+    @legacy_routes.get("/internal/bitrix/events")
+    async def bitrix_event_status(request: Request) -> dict:
+        _verify_internal_secret(request)
+        status = await mirror.event_status()
+        secondary = application.bot_data.get("secondary_portal")
+        if secondary is not None:
+            status["secondary"] = await secondary.status()
+        return status
+
+    @legacy_routes.get("/internal/forwarding")
     async def forwarding_status(request: Request) -> dict[str, object]:
         _verify_internal_secret(request)
         return {"ok": True, "forwarding_enabled": mirror.is_forwarding_enabled()}
 
-    @app.post("/internal/forwarding")
+    @legacy_routes.post("/internal/forwarding")
     async def set_forwarding(request: Request) -> dict[str, object]:
         _verify_internal_secret(request)
         payload = await request.json()
@@ -119,8 +150,10 @@ def _build_http_app(settings: Settings, application: Application, mirror: Mirror
         current = await mirror.set_forwarding_enabled(enabled)
         return {"ok": True, "forwarding_enabled": current}
 
-    @app.post(settings.mirror_internal_event_path)
+    @legacy_routes.post(settings.mirror_internal_event_path)
     async def bitrix_event_bridge(request: Request) -> dict[str, object]:
+        if settings.bitrix_event_mode == "fetch":
+            raise HTTPException(status_code=409, detail="Bitrix events are consumed by the fetch inbox")
         if not settings.bitrix_webhook_bridge_enabled:
             raise HTTPException(status_code=404, detail="Bitrix webhook bridge is disabled")
 
@@ -143,6 +176,9 @@ def _build_http_app(settings: Settings, application: Application, mirror: Mirror
         )
         return {"ok": True, "accepted": accepted}
 
+    if mirror is not None:
+        app.include_router(legacy_routes)
+
     @app.post(settings.telegram_webhook_path)
     async def telegram_webhook(request: Request) -> dict[str, object]:
         if not settings.telegram_webhook_enabled:
@@ -156,6 +192,11 @@ def _build_http_app(settings: Settings, application: Application, mirror: Mirror
         payload = await request.json()
         update = Update.de_json(payload, application.bot)
         if update is not None:
+            secondary = application.bot_data.get("secondary_portal")
+            if secondary is not None and not secondary.ready:
+                chat = update.effective_chat
+                if chat is not None and chat.id == secondary.mapping.tg_chat_id:
+                    raise HTTPException(status_code=503, detail="Secondary Bitrix portal is starting")
             await application.process_update(update)
         return {"ok": True}
 
@@ -185,31 +226,48 @@ async def _verify_telegram_webhook(application: Application, settings: Settings)
     return status
 
 
-async def _run_combined_runtime(settings: Settings, bitrix: BitrixClient, mirror: MirrorService) -> None:
+async def _run_combined_runtime(
+    settings: Settings, bitrix: BitrixClient | None, mirror: MirrorService | None, secondary: SecondaryPortal | None = None,
+    *, personal_config: PersonalSettings | None = None,
+) -> None:
     logger = logging.getLogger("tg-bitrix-mirror")
-    application = _build_application(settings, bitrix, mirror, with_callbacks=False)
+    application = _build_application(settings, bitrix, mirror, with_callbacks=False, personal_config=personal_config)
+    personal = application.bot_data.get("personal_runtime")
+    if secondary is not None:
+        application.bot_data["secondary_portal"] = secondary
     web_app = _build_http_app(settings, application, mirror)
+    log_level = os.getenv("UVICORN_LOG_LEVEL", os.getenv("LOG_LEVEL", "info")).lower()
+    if personal is not None and log_level == "trace":
+        # Uvicorn trace middleware logs the query string even without access logs.
+        log_level = "debug"
     server = uvicorn.Server(
         uvicorn.Config(
             web_app,
             host=settings.mirror_http_host,
             port=settings.mirror_http_port,
-            log_level=os.getenv("UVICORN_LOG_LEVEL", os.getenv("LOG_LEVEL", "info")).lower(),
+            log_level=log_level,
+            access_log=personal is None,
         )
     )
 
-    await application.initialize()
-    await application.start()
-    await mirror.start(application)
-    logger.info(
-        "Combined runtime started. host=%s port=%s bitrix_bridge=%s telegram_webhook=%s",
-        settings.mirror_http_host,
-        settings.mirror_http_port,
-        settings.bitrix_webhook_bridge_enabled,
-        settings.telegram_webhook_enabled,
-    )
-
+    webhook_registered = False
     try:
+        await application.initialize()
+        await application.start()
+        if mirror is not None:
+            await mirror.start(application)
+        if personal is not None:
+            await personal.start()
+        if secondary is not None:
+            secondary.start(application)
+        logger.info(
+            "Combined runtime started. host=%s port=%s bitrix_bridge=%s telegram_webhook=%s",
+            settings.mirror_http_host,
+            settings.mirror_http_port,
+            settings.bitrix_webhook_bridge_enabled,
+            settings.telegram_webhook_enabled,
+        )
+
         if settings.telegram_webhook_enabled:
             assert settings.telegram_webhook_public_url is not None
             assert settings.telegram_webhook_secret is not None
@@ -219,6 +277,7 @@ async def _run_combined_runtime(settings: Settings, bitrix: BitrixClient, mirror
                 secret_token=settings.telegram_webhook_secret,
                 drop_pending_updates=settings.telegram_webhook_drop_pending_updates,
             )
+            webhook_registered = True
             status = await _verify_telegram_webhook(application, settings)
             logger.info(
                 "Telegram webhook enabled at %s%s pending_updates=%s ip=%s",
@@ -232,27 +291,41 @@ async def _run_combined_runtime(settings: Settings, bitrix: BitrixClient, mirror
                 raise RuntimeError("python-telegram-bot updater is not available for polling mode")
             await application.updater.start_polling(
                 allowed_updates=_allowed_updates(),
-                drop_pending_updates=True,
+                drop_pending_updates=settings.telegram_webhook_drop_pending_updates,
             )
             logger.info("Telegram polling started inside combined runtime")
 
-        await server.serve()
+        access_logger = logging.getLogger("uvicorn.access")
+        callback_filter = PersonalCallbackAccessFilter()
+        access_logger.addFilter(callback_filter)
+        try:
+            await server.serve()
+        finally:
+            access_logger.removeFilter(callback_filter)
     finally:
-        if settings.telegram_webhook_enabled:
+        if webhook_registered:
             with contextlib.suppress(Exception):
                 await application.bot.delete_webhook(drop_pending_updates=False)
         elif application.updater is not None and application.updater.running:
             with contextlib.suppress(Exception):
                 await application.updater.stop()
 
-        with contextlib.suppress(Exception):
-            await mirror.stop()
+        if secondary is not None:
+            with contextlib.suppress(Exception):
+                await secondary.stop()
+        if mirror is not None:
+            with contextlib.suppress(Exception):
+                await mirror.stop()
         with contextlib.suppress(Exception):
             await application.stop()
+        if personal is not None:
+            with contextlib.suppress(Exception):
+                await personal.stop()
         with contextlib.suppress(Exception):
             await application.shutdown()
-        with contextlib.suppress(Exception):
-            await bitrix.close()
+        if bitrix is not None:
+            with contextlib.suppress(Exception):
+                await bitrix.close()
         logger.info("Combined runtime stopped")
 
 
@@ -260,10 +333,25 @@ def main() -> None:
     load_dotenv()
     _configure_logging()
 
-    settings = Settings.from_env()
+    personal_config = PersonalSettings.from_env()
+    personal_only = _parse_bool("PERSONAL_ONLY", "false")
+    if personal_only and personal_config is None:
+        raise ValueError("PERSONAL_ONLY requires personal OAuth configuration")
+    settings = Settings.from_env(personal_only=personal_only) if personal_only else Settings.from_env()
+    if personal_config is not None:
+        # PTB debug logs can contain complete Telegram updates and bot API payloads.
+        logging.getLogger("telegram").setLevel(logging.WARNING)
+    if personal_only:
+        asyncio.run(_run_combined_runtime(settings, None, None, personal_config=personal_config))
+        return
     bitrix = BitrixClient(settings)
     state_store = MirrorStateStore(settings.mirror_state_db_path)
-    mirror = MirrorService(settings, bitrix, state_store)
+    other_settings = secondary_settings(settings)
+    mirror = MirrorService(
+        settings, bitrix, state_store,
+        excluded_telegram_chat_id=other_settings.chat_mappings[0].tg_chat_id if other_settings else None,
+    )
+    secondary = SecondaryPortal(other_settings, mirror) if other_settings else None
 
     logger = logging.getLogger("tg-bitrix-mirror")
     logger.info(
@@ -276,15 +364,16 @@ def main() -> None:
         settings.bitrix_webhook_bridge_enabled,
     )
 
-    if settings.telegram_webhook_enabled or settings.bitrix_webhook_bridge_enabled:
-        asyncio.run(_run_combined_runtime(settings, bitrix, mirror))
+    if (secondary is not None or personal_config is not None or settings.telegram_webhook_enabled
+            or settings.bitrix_webhook_bridge_enabled or settings.bitrix_event_mode == "fetch"):
+        asyncio.run(_run_combined_runtime(settings, bitrix, mirror, secondary, personal_config=personal_config))
         return
 
     application = _build_application(settings, bitrix, mirror, with_callbacks=True)
     logger.info("Starting legacy polling runtime")
     application.run_polling(
         allowed_updates=_allowed_updates(),
-        drop_pending_updates=True,
+        drop_pending_updates=settings.telegram_webhook_drop_pending_updates,
     )
 
 

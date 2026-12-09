@@ -18,10 +18,10 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 logger = logging.getLogger("bitrix-bot")
 
 BITRIX_WEBHOOK_BASE = os.getenv("BITRIX_WEBHOOK_BASE", "").rstrip("/")
-BITRIX_CLIENT_ID = (
-    os.getenv("BITRIX_CLIENT_ID", "").strip()
-    or os.getenv("BITRIX_BOT_CLIENT_ID", "").strip()
-)
+BITRIX_BOT_TOKEN = os.getenv("BITRIX_BOT_TOKEN", "").strip()
+BITRIX_EVENT_MODE = os.getenv("BITRIX_EVENT_MODE", "legacy").strip().lower()
+if BITRIX_EVENT_MODE == "legacy" and not BITRIX_BOT_TOKEN:
+    BITRIX_BOT_TOKEN = os.getenv("BITRIX_CLIENT_ID", "").strip() or os.getenv("BITRIX_BOT_CLIENT_ID", "").strip()
 BITRIX_BOT_ID = os.getenv("BITRIX_BOT_ID", "").strip()  # опционально, как fallback
 BITRIX_WEBHOOK_BRIDGE_ENABLED = os.getenv("BITRIX_WEBHOOK_BRIDGE_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
 MIRROR_INTERNAL_BASE_URL = os.getenv("MIRROR_INTERNAL_BASE_URL", "").strip().rstrip("/")
@@ -190,15 +190,15 @@ async def send_bot_message(dialog_id: str, message: str, bot_id: str = ""):
     final_bot_id = bot_id or BITRIX_BOT_ID
     if not BITRIX_WEBHOOK_BASE:
         raise RuntimeError("BITRIX_WEBHOOK_BASE is empty")
-    if not BITRIX_CLIENT_ID:
-        raise RuntimeError("BITRIX_CLIENT_ID is empty")
+    if not BITRIX_BOT_TOKEN:
+        raise RuntimeError("BITRIX_BOT_TOKEN is empty")
     if not final_bot_id:
         raise RuntimeError("BOT_ID not found in payload and BITRIX_BOT_ID is empty")
 
     url = f"{BITRIX_WEBHOOK_BASE}/imbot.v2.Chat.Message.send"
     payload = {
         "botId": int(final_bot_id),
-        "botToken": BITRIX_CLIENT_ID,
+        "botToken": BITRIX_BOT_TOKEN,
         "dialogId": dialog_id,
         "fields": {
             "message": message,
@@ -242,6 +242,8 @@ async def health():
 
 @app.post("/bitrix/bot")
 async def bitrix_bot(request: Request):
+    if BITRIX_EVENT_MODE == "fetch":
+        raise HTTPException(status_code=410, detail="Fetch mode owns bot events; webhook processing is disabled")
     raw = await request.body()
     payload = parse_bitrix_form(raw)
 

@@ -5,15 +5,18 @@ import hashlib
 import html
 import logging
 import re
+import secrets
+import time
 from io import BytesIO
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Callable, Awaitable
 
 from telegram import Message, ReactionTypeEmoji
 from telegram.error import BadRequest, ChatMigrated
 from telegram.ext import Application
 
 from bitrix_client import BitrixClient
+from bitrix_events import EventInbox, EventRuntime, EventContractError
 from mirror_state_store import MirrorStateStore
 from models import BitrixDialogSnapshot, BitrixFile, BitrixMessage, CursorState, MessageMirrorLink, MirrorOrigin
 from settings import ChatMapping, Settings
@@ -59,8 +62,15 @@ class MirrorService:
         settings: Settings,
         bitrix: BitrixClient,
         state_store: MirrorStateStore,
+        *,
+        excluded_telegram_chat_id: int | None = None,
+        fixed_mapping: bool = False,
+        forwarding_gate: Callable[[], bool] | None = None,
     ) -> None:
-        self.settings = settings
+        self._excluded_telegram_chat_id = excluded_telegram_chat_id
+        self._fixed_mapping = fixed_mapping
+        self._forwarding_gate = forwarding_gate
+        self.settings = dataclasses.replace(settings, chat_mappings=self._allowed_mappings(settings.chat_mappings))
         self.bitrix = bitrix
         self.state_store = state_store
         self._last_seen_bitrix_message_ids: dict[str, Optional[int]] = {}
@@ -70,9 +80,9 @@ class MirrorService:
         self._channel_queues: dict[int, asyncio.Queue[Message]] = {}
         self._channel_workers: dict[int, asyncio.Task] = {}
         self._tg_to_mappings: dict[int, list[ChatMapping]] = {}
-        for mapping in settings.chat_mappings:
+        for mapping in self.settings.chat_mappings:
             self._tg_to_mappings.setdefault(mapping.tg_chat_id, []).append(mapping)
-        self._bitrix_to_mapping: dict[str, ChatMapping] = {m.bitrix_dialog_id: m for m in settings.chat_mappings}
+        self._bitrix_to_mapping: dict[str, ChatMapping] = {m.bitrix_dialog_id: m for m in self.settings.chat_mappings}
         self._cleanup_task: Optional[asyncio.Task[None]] = None
         self._application: Optional[Application] = None
         self._bitrix_sync_locks: dict[str, asyncio.Lock] = {}
@@ -82,6 +92,14 @@ class MirrorService:
         self._forwarding_enabled = True
         self._scheduler_task: Optional[asyncio.Task] = None
         self._poll_semaphore: Optional[asyncio.Semaphore] = None
+        self._event_runtime: Optional[EventRuntime] = None
+        self._bot_registration: dict = {}
+        self._reaction_status: dict = {}
+
+    def _allowed_mappings(self, mappings: tuple[ChatMapping, ...]) -> tuple[ChatMapping, ...]:
+        if self._excluded_telegram_chat_id is None:
+            return mappings
+        return tuple(mapping for mapping in mappings if mapping.tg_chat_id != self._excluded_telegram_chat_id)
 
     def get_mapping_for_telegram_chat(self, tg_chat_id: int) -> Optional[ChatMapping]:
         mappings = self._tg_to_mappings.get(tg_chat_id)
@@ -170,7 +188,7 @@ class MirrorService:
         return self.resolve_mapping_for_telegram_message(message) is not None
 
     def is_forwarding_enabled(self) -> bool:
-        return self._forwarding_enabled
+        return self._forwarding_gate() if self._forwarding_gate is not None else self._forwarding_enabled
 
     async def set_forwarding_enabled(self, enabled: bool) -> bool:
         self._forwarding_enabled = enabled
@@ -182,7 +200,9 @@ class MirrorService:
         return await self.state_store.is_admin(tg_user_id)
 
     async def reload_mappings(self) -> None:
-        mappings = await self.state_store.load_all_chat_mappings()
+        if self._fixed_mapping:
+            return
+        mappings = self._allowed_mappings(await self.state_store.load_all_chat_mappings())
         self.settings = dataclasses.replace(self.settings, chat_mappings=mappings)
         new_tg: dict[int, list[ChatMapping]] = {}
         for m in mappings:
@@ -197,6 +217,8 @@ class MirrorService:
                 task.cancel()
                 self._channel_queues.pop(chat_id, None)
 
+        if self.settings.bitrix_event_mode == "fetch":
+            return
         if self._scheduler_task is None and mappings and self._application is not None:
             await self.start_bitrix_polling(self._application)
         elif not mappings and self._scheduler_task is not None:
@@ -214,6 +236,8 @@ class MirrorService:
         topic_id: Optional[int],
         label: str,
     ) -> None:
+        if tg_chat_id == self._excluded_telegram_chat_id:
+            raise ValueError("Связка этого Telegram-чата задаётся в настройках второго портала.")
         existing = self._bitrix_to_mapping.get(bitrix_dialog_id)
         if existing is not None and existing.tg_chat_id != tg_chat_id:
             raise ValueError(f"Bitrix dialog {bitrix_dialog_id} уже привязан к другому чату Telegram")
@@ -280,12 +304,25 @@ class MirrorService:
                 "No chat mappings are configured. "
                 "Add mappings via the monitoring web dashboard (/monitor) and restart the service."
             )
-        await self._cleanup_stale_chat_links()
+        if self.settings.bitrix_event_mode == "fetch":
+            self._bot_registration = await self.bitrix.validate_bot()
+            inbox = EventInbox(self.settings.mirror_state_db_path,
+                               self.settings.bitrix_webhook_base, self.settings.bitrix_bot_id,
+                               dialog_id=self.settings.chat_mappings[0].bitrix_dialog_id if self._fixed_mapping else None)
+            self._event_runtime = EventRuntime(self.settings, self.bitrix, inbox, self.handle_bitrix_event)
+            await self._event_runtime.start()
+            if self.settings.bitrix_reaction_policy == "message_get":
+                self._event_runtime.tasks.append(asyncio.create_task(self._reaction_loop(), name="bitrix-reactions"))
+        else:
+            await self._cleanup_stale_chat_links()
         self._cleanup_task = asyncio.create_task(self._periodic_cleanup_loop(), name="periodic-cleanup")
         await self.start_bitrix_polling(application)
 
     async def stop(self) -> None:
         self._stop_event.set()
+        if self._event_runtime is not None:
+            await self._event_runtime.stop()
+            self._event_runtime = None
         if self._cleanup_task is not None:
             self._cleanup_task.cancel()
             try:
@@ -320,7 +357,7 @@ class MirrorService:
         self._application = None
 
     async def enqueue_telegram_message(self, message: Message) -> None:
-        if not self._forwarding_enabled:
+        if not self.is_forwarding_enabled():
             logger.info("Dropping Telegram message %s because forwarding is disabled", message.message_id)
             return
 
@@ -356,9 +393,11 @@ class MirrorService:
         message_id: Optional[int] = None,
         reply_id: Optional[int] = None,
     ) -> bool:
+        if self.settings.bitrix_event_mode == "fetch":
+            return False  # Never turn a legacy/public webhook into user-history reads.
         if not self.settings.sync_bitrix_to_telegram:
             return False
-        if not self._forwarding_enabled:
+        if not self.is_forwarding_enabled():
             logger.info("Dropping Bitrix webhook for dialog %s because forwarding is disabled", dialog_id)
             if message_id is not None:
                 await self._persist_cursor(dialog_id, message_id)
@@ -408,6 +447,196 @@ class MirrorService:
         task.add_done_callback(_clear_task)
         return True
 
+    async def event_status(self) -> dict:
+        if self._event_runtime is None:
+            return {"mode": self.settings.bitrix_event_mode, "running": False}
+        status = await self._event_runtime.inbox.status()
+        status.update(mode="fetch", running=all(not t.done() for t in self._event_runtime.tasks),
+                      bot=self._bot_registration, reaction_policy=self.settings.bitrix_reaction_policy,
+                      employee_reactions="message_get" if self.settings.bitrix_reaction_policy == "message_get" else "not_mirrored",
+                      reaction_reconciliation=self._reaction_status)
+        return status
+
+    def _link_matches_mapping(self, link: MessageMirrorLink, mapping: ChatMapping) -> bool:
+        if link.telegram_chat_id != mapping.tg_chat_id:
+            return False
+        active = self.resolve_mapping_for_chat_and_thread(link.telegram_chat_id, link.telegram_message_thread_id)
+        return active is not None and active.bitrix_dialog_id == mapping.bitrix_dialog_id
+
+    async def reconcile_reactions_once(self, *, spacing: float = 0.5) -> None:
+        if not self.is_forwarding_enabled() or not self.settings.sync_bitrix_to_telegram:
+            return
+        await self.reload_mappings()
+        checked, last_error = 0, None
+        private_chat_ids = {}
+        for tg_chat_id in self._tg_to_mappings:
+            links = await self.state_store.recent_message_links(tg_chat_id, self.settings.bitrix_reaction_scan_limit)
+            for link in links:
+                try:
+                    result = await self.bitrix.get_bot_message(link.bitrix_message_id)
+                    message = BitrixClient.snapshot_from_v2(result).messages[0]
+                    # A Telegram chat can contain bindings to multiple Bitrix dialogs.
+                    dialog = f"chat{result['message'].get('chatId')}"
+                    mapping = self.get_mapping_for_bitrix_dialog(dialog)
+                    if mapping is None:
+                        for candidate in self._tg_to_mappings[tg_chat_id]:
+                            if not candidate.bitrix_dialog_id.isdecimal():
+                                continue
+                            if candidate.bitrix_dialog_id not in private_chat_ids:
+                                chat = await self.bitrix.get_bot_chat(candidate.bitrix_dialog_id)
+                                private_chat_ids[candidate.bitrix_dialog_id] = chat["chat"]["id"]
+                            if private_chat_ids[candidate.bitrix_dialog_id] == result["message"].get("chatId"):
+                                mapping = candidate
+                                break
+                    if mapping is None or not self._link_matches_mapping(link, mapping):
+                        continue
+                    all_likes = ",".join(map(str, message.like_user_ids))
+                    if all_likes != link.last_seen_bitrix_likes:
+                        external_likes = [uid for uid in message.like_user_ids if uid != self.settings.bitrix_bot_id]
+                        await self._sync_bitrix_reaction_to_telegram(self._application, link, bool(external_likes))
+                        await self.state_store.update_reaction_state(bitrix_message_id=message.message_id,
+                            last_seen_bitrix_likes=all_likes)
+                    checked += 1
+                except Exception as exc:
+                    last_error = getattr(exc, "code", type(exc).__name__)
+                finally:
+                    await asyncio.sleep(spacing)
+        self._reaction_status = {"last_scan_at": int(time.time()), "checked": checked, "last_error": last_error}
+
+    async def _reaction_loop(self) -> None:
+        while True:
+            await asyncio.sleep(self.settings.bitrix_reaction_poll_seconds)
+            try:
+                await self.reconcile_reactions_once()
+            except Exception as exc:
+                self._reaction_status["last_error"] = getattr(exc, "code", type(exc).__name__)
+
+    async def handle_bitrix_event(self, event: dict) -> None:
+        assert self._event_runtime is not None and self._application is not None
+        inbox = self._event_runtime.inbox
+        _, started_at = await inbox.position()
+        if event["occurred_at"] < started_at:
+            return  # Consume existing queue without replaying pre-pilot history.
+        kind, data = event["type"], event["data"]
+        if kind.startswith("ONIMBOT") and not kind.startswith("ONIMBOTV2"):
+            raise EventContractError("LEGACY_BOT_REGISTRATION_EVENTS")
+        if kind not in {"ONIMBOTV2MESSAGEADD", "ONIMBOTV2MESSAGEUPDATE", "ONIMBOTV2REACTIONCHANGE",
+                        "ONIMBOTV2COMMANDADD", "ONIMBOTV2JOINCHAT"}:
+            # Deletions were not mirrored by the legacy application either.
+            logger.info("Ignoring unsupported Bitrix event type=%s id=%s", kind, event["event_id"])
+            return
+        dialog_id = event["dialog_id"]
+        if dialog_id == "_bot":
+            raise EventContractError("EVENT_DIALOG_MISSING")
+        if kind == "ONIMBOTV2JOINCHAT":
+            return
+        raw_message = data.get("message")
+        if not isinstance(raw_message, dict) or type(raw_message.get("id")) is not int:
+            raise EventContractError("EVENT_MESSAGE_MISSING")
+        user = data.get("user") or {}
+        if user.get("bot") is True or raw_message.get("isSystem") is True:
+            # Reaction user is the reactor, not the message author.
+            if kind != "ONIMBOTV2REACTIONCHANGE":
+                return
+        if raw_message.get("authorId") == self.settings.bitrix_bot_id and kind != "ONIMBOTV2REACTIONCHANGE":
+            return
+        text = str(raw_message.get("text") or "").strip()
+        if kind == "ONIMBOTV2COMMANDADD":
+            command = data.get("command") or {}
+            text = str(command.get("command") or "").strip()
+            if text and not text.startswith("/"):
+                text = "/" + text
+        if text.lower().split(" ")[0] == "/tg_connect" and kind in {"ONIMBOTV2MESSAGEADD", "ONIMBOTV2COMMANDADD"}:
+            if not self._fixed_mapping:
+                await self._handle_connect_event(event)
+            return
+        if not self.is_forwarding_enabled() or not self.settings.sync_bitrix_to_telegram:
+            return
+        # Changes made through the dashboard are visible without restarting the consumer.
+        await self.reload_mappings()
+        mapping = self.get_mapping_for_bitrix_dialog(dialog_id)
+        if mapping is None:
+            return
+        if not self._fixed_mapping and event["occurred_at"] < await self.state_store.mapping_created_at(dialog_id):
+            return
+        link = await self.state_store.get_link_by_bitrix_message(bitrix_message_id=raw_message["id"])
+        if kind == "ONIMBOTV2REACTIONCHANGE":
+            if link is None or not self._link_matches_mapping(link, mapping) or data.get("reaction") != "like":
+                return
+            # Fetch the current aggregate LIKE state instead of interpreting one actor's delete
+            # as deletion of every other actor's reaction.
+            result = await self.bitrix.get_bot_message(raw_message["id"])
+            message = BitrixClient.snapshot_from_v2(result).messages[0]
+            likes = tuple(uid for uid in message.like_user_ids if uid != self.settings.bitrix_bot_id)
+            await self._sync_bitrix_reaction_to_telegram(self._application, link, bool(likes))
+            await self.state_store.update_reaction_state(bitrix_message_id=message.message_id,
+                last_seen_bitrix_likes=",".join(map(str, message.like_user_ids)))
+            return
+        if kind == "ONIMBOTV2COMMANDADD":
+            return
+        if "text" not in raw_message or "authorId" not in raw_message or "params" not in raw_message:
+            result = await self.bitrix.get_bot_message(raw_message["id"])
+            raw_message = result["message"]
+            if raw_message.get("chatId") != (data.get("chat") or {}).get("id"):
+                raise EventContractError("MESSAGE_CHAT_MISMATCH")
+            data = {**data, **result}
+        if raw_message.get("chatId") != (data.get("chat") or {}).get("id"):
+            raise EventContractError("MESSAGE_CHAT_MISMATCH")
+        snapshot = BitrixClient.snapshot_from_v2(data)
+        message = snapshot.messages[0]
+        if message.author_id in {0, self.settings.bitrix_bot_id}:
+            return
+        if kind == "ONIMBOTV2MESSAGEUPDATE":
+            if link is not None and link.origin == MirrorOrigin.BITRIX and self._link_matches_mapping(link, mapping):
+                revision = self._build_bitrix_revision(message)
+                if revision != link.last_seen_bitrix_revision:
+                    await self._apply_bitrix_edit_to_telegram(self._application, snapshot, link, message)
+                    await self.state_store.upsert_link(telegram_chat_id=link.telegram_chat_id,
+                        telegram_message_id=link.telegram_message_id, bitrix_message_id=message.message_id,
+                        origin=link.origin, telegram_message_date_unix=link.telegram_message_date_unix,
+                        bitrix_author_id=message.author_id, last_seen_bitrix_revision=revision,
+                        telegram_message_thread_id=link.telegram_message_thread_id)
+            return
+        # Message identity, not a high-water cursor, suppresses redelivery after restart.
+        if link is not None or message.is_sticker or message.is_meeting or message.is_task:
+            return
+        if not message.text.strip() and not message.file_ids:
+            return
+        thread_id = None if self._is_multi_topic_mode(mapping) else mapping.default_topic_id
+        reply_tg_id = None
+        if message.reply_id is not None:
+            reply = await self.state_store.get_link_by_bitrix_message(bitrix_message_id=message.reply_id)
+            if reply is not None and self._link_matches_mapping(reply, mapping):
+                reply_tg_id, thread_id = reply.telegram_message_id, reply.telegram_message_thread_id
+            else:
+                # Context is allowed under bot permissions; never forward its old messages.
+                try:
+                    await self.bitrix.get_bot_message_context(message.reply_id, range_size=1)
+                except Exception as exc:
+                    from bitrix_client import BitrixAPIError
+                    if not isinstance(exc, BitrixAPIError):
+                        raise
+                    logger.warning("Reply context unavailable under bot permissions: %s", exc.code)
+        forwarded = await self._forward_bitrix_message(self._application, snapshot, message,
+            self._resolve_bitrix_sender_name(snapshot, message), tg_chat_id=mapping.tg_chat_id,
+            message_thread_id=thread_id, reply_to_message_id=reply_tg_id,
+            before_send=lambda: inbox.mark_sending(event["event_id"]))
+        await self.state_store.upsert_link(telegram_chat_id=forwarded.chat_id,
+            telegram_message_id=forwarded.message_id, bitrix_message_id=message.message_id,
+            origin=MirrorOrigin.BITRIX,
+            telegram_message_date_unix=int(forwarded.date.timestamp()) if forwarded.date else None,
+            bitrix_author_id=message.author_id, last_seen_bitrix_revision=self._build_bitrix_revision(message),
+            telegram_message_thread_id=thread_id)
+
+    async def _handle_connect_event(self, event: dict) -> None:
+        assert self._event_runtime is not None
+        # Persist token before sending; a retry must not create a second token.
+        token = secrets.token_hex(4)
+        await self.state_store.save_pending_connection(event["dialog_id"], token, int(time.time()) + 600)
+        await self._event_runtime.inbox.mark_sending(event["event_id"])
+        await self.bitrix.send_message("Отправьте в Telegram-группу в течение 10 минут:\n"
+            f"/connect {event['dialog_id']} {token}", dialog_id=event["dialog_id"])
+
     async def _prime_bitrix_cursor_from_webhook(self, dialog_id: str, message_id: int) -> None:
         if self._last_seen_bitrix_message_ids.get(dialog_id) is not None:
             return
@@ -433,7 +662,7 @@ class MirrorService:
         )
 
     async def sync_telegram_edit(self, message: Message) -> None:
-        if not self._forwarding_enabled:
+        if not self.is_forwarding_enabled():
             logger.info(
                 "Skipping Telegram edit %s from chat %s because forwarding is disabled",
                 message.message_id,
@@ -459,7 +688,7 @@ class MirrorService:
         )
 
     async def sync_telegram_reaction(self, chat_id: int, message_id: int, has_reactions: bool) -> None:
-        if not self._forwarding_enabled:
+        if not self.is_forwarding_enabled():
             logger.info(
                 "Skipping Telegram reaction for message %s in chat %s because forwarding is disabled",
                 message_id,
@@ -487,7 +716,6 @@ class MirrorService:
             await self.state_store.update_reaction_state(
                 bitrix_message_id=link.bitrix_message_id,
                 bitrix_liked_by_bot=has_reactions,
-                last_seen_bitrix_likes=link.last_seen_bitrix_likes,
             )
             if has_reactions:
                 logger.info(
@@ -511,6 +739,8 @@ class MirrorService:
             )
 
     async def start_bitrix_polling(self, application: Application) -> None:
+        if self.settings.bitrix_event_mode == "fetch":
+            return
         if not self.settings.sync_bitrix_to_telegram:
             logger.info("Bitrix → Telegram sync is disabled by configuration")
             return
@@ -571,7 +801,7 @@ class MirrorService:
                 break
 
             try:
-                if not self._forwarding_enabled:
+                if not self.is_forwarding_enabled():
                     logger.info(
                         "Dropping queued message %s from chat %s because forwarding is disabled",
                         message.message_id,
@@ -594,7 +824,8 @@ class MirrorService:
                 reply_bitrix_id: Optional[int] = None
                 if message.reply_to_message:
                     is_topic_header_reply = (
-                        message.message_thread_id is not None
+                        getattr(message.chat, "is_forum", False)
+                        and message.message_thread_id is not None
                         and message.reply_to_message.message_id == message.message_thread_id
                     )
                     if not is_topic_header_reply:
@@ -620,7 +851,7 @@ class MirrorService:
                     telegram_message_date_unix=int(message.date.timestamp()) if message.date else None,
                     bitrix_author_id=None,
                     last_seen_bitrix_revision="telegram-origin",
-                    telegram_message_thread_id=message.message_thread_id,
+                    telegram_message_thread_id=message.message_thread_id if getattr(message.chat, "is_forum", False) else None,
                 )
             except Exception:
                 logger.exception("Failed to mirror Telegram message in chat %s", chat_id)
@@ -652,7 +883,7 @@ class MirrorService:
         tg_chat_id = mapping.tg_chat_id
         last_seen = self._last_seen_bitrix_message_ids.get(dialog_id)
 
-        if not self._forwarding_enabled:
+        if not self.is_forwarding_enabled():
             latest_message_id = await self.bitrix.get_latest_message_id(dialog_id=dialog_id)
             await self._persist_cursor(dialog_id, latest_message_id)
             logger.info(
@@ -667,7 +898,7 @@ class MirrorService:
             limit_total=self.settings.bitrix_rescan_recent_messages_limit,
         )
         logger.debug("Loaded full Bitrix snapshot for reconcile dialog=%s: message_count=%s", dialog_id, len(recent_snapshot.messages))
-        await self._reconcile_recent_bitrix_messages(application, recent_snapshot)
+        await self._reconcile_recent_bitrix_messages(application, recent_snapshot, mapping)
 
         snapshot = await self.bitrix.get_messages_after(dialog_id=dialog_id, after_id=last_seen or 0)
         logger.debug(
@@ -709,9 +940,9 @@ class MirrorService:
                 reply_link = await self.state_store.get_link_by_bitrix_message(
                     bitrix_message_id=bitrix_message.reply_id
                 )
-                if reply_link is not None:
+                if reply_link is not None and self._link_matches_mapping(reply_link, mapping):
                     reply_tg_id = reply_link.telegram_message_id
-                    if reply_link.telegram_chat_id == tg_chat_id and reply_link.telegram_message_thread_id is not None:
+                    if reply_link.telegram_message_thread_id is not None:
                         message_thread_id = reply_link.telegram_message_thread_id
                     logger.info(
                         "Reply chain resolved: bitrix_msg=%s reply_id=%s -> tg_msg=%s",
@@ -839,12 +1070,16 @@ class MirrorService:
         tg_chat_id: int,
         message_thread_id: Optional[int] = None,
         reply_to_message_id: Optional[int] = None,
+        before_send: Optional[Callable[[], Awaitable[None]]] = None,
     ) -> Message:
         async def _send_with_thread_fallback(send_callable):
+            if before_send is not None:
+                await before_send()
             try:
                 return await send_callable(message_thread_id, reply_to_message_id)
             except BadRequest as exc:
-                if message_thread_id is None or "Message thread not found" not in str(exc):
+                if (self.settings.bitrix_event_mode == "fetch" or message_thread_id is None
+                        or "Message thread not found" not in str(exc)):
                     raise
                 logger.warning(
                     "Telegram thread_id=%s not found for Bitrix message %s in chat %s; falling back to main feed",
@@ -856,7 +1091,7 @@ class MirrorService:
 
         rendered = self.render_bitrix_message(bitrix_message, sender_name=sender_name)
         attachment = self._select_bitrix_file(snapshot, bitrix_message)
-        if attachment is None or not attachment.url_download:
+        if attachment is None or (not attachment.url_download and self.settings.bitrix_event_mode != "fetch"):
             return await _send_with_thread_fallback(
                 lambda thread_id, reply_id: application.bot.send_message(
                     chat_id=tg_chat_id,
@@ -867,23 +1102,27 @@ class MirrorService:
                     disable_web_page_preview=self.settings.disable_link_preview,
                 )
             )
+        async def send_without_file(notice):
+            return await _send_with_thread_fallback(
+                lambda thread_id, reply_id: application.bot.send_message(
+                    chat_id=tg_chat_id, message_thread_id=thread_id, reply_to_message_id=reply_id,
+                    text=rendered + notice, parse_mode="HTML",
+                    disable_web_page_preview=self.settings.disable_link_preview,
+                )
+            )
+
         try:
-            file_bytes = await self.bitrix.download_file_by_id(attachment.file_id, fallback_url=attachment.url_download)
+            try:
+                if self.settings.bitrix_event_mode == "fetch":
+                    file_bytes, attachment = await self.bitrix.download_bot_attachment(attachment.file_id)
+                else:
+                    file_bytes = await self.bitrix.download_file_by_id(attachment.file_id, fallback_url=attachment.url_download)
+            except EventContractError as exc:
+                if str(exc) != "ATTACHMENT_TOO_LARGE":
+                    raise
+                return await send_without_file("\n\n[Файл слишком большой для пересылки]")
             if len(file_bytes) > self.settings.max_file_size_bytes:
-                logger.warning(
-                    "Bitrix file too large (%s bytes > %s max), sending text only for message %s",
-                    len(file_bytes), self.settings.max_file_size_bytes, bitrix_message.message_id,
-                )
-                return await _send_with_thread_fallback(
-                    lambda thread_id, reply_id: application.bot.send_message(
-                        chat_id=tg_chat_id,
-                        message_thread_id=thread_id,
-                        reply_to_message_id=reply_id,
-                        text=rendered + "\n\n[Файл слишком большой для пересылки]",
-                        parse_mode="HTML",
-                        disable_web_page_preview=self.settings.disable_link_preview,
-                    )
-                )
+                return await send_without_file("\n\n[Файл слишком большой для пересылки]")
             if attachment.is_image:
                 return await _send_with_thread_fallback(
                     lambda thread_id, reply_id: application.bot.send_photo(
@@ -932,18 +1171,13 @@ class MirrorService:
                         parse_mode="HTML",
                     )
                 )
-        except Exception:
+        except Exception as exc:
+            if self.settings.bitrix_event_mode == "fetch":
+                if isinstance(exc, BadRequest) and "caption is too long" in str(exc).casefold():
+                    return await send_without_file("\n\n[Вложение не доставлено: подпись слишком длинная]")
+                raise  # A failed/ambiguous media send must not send another text copy.
             logger.exception("Failed to forward Bitrix file for message %s, falling back to text", bitrix_message.message_id)
-            return await _send_with_thread_fallback(
-                lambda thread_id, reply_id: application.bot.send_message(
-                    chat_id=tg_chat_id,
-                    message_thread_id=thread_id,
-                    reply_to_message_id=reply_id,
-                    text=rendered,
-                    parse_mode="HTML",
-                    disable_web_page_preview=self.settings.disable_link_preview,
-                )
-            )
+            return await send_without_file("")
 
     def _select_bitrix_file(self, snapshot: BitrixDialogSnapshot, bitrix_message: BitrixMessage) -> Optional[BitrixFile]:
         # Primary: use explicit file_ids extracted from message params
@@ -988,13 +1222,15 @@ class MirrorService:
             self._last_seen_bitrix_message_ids[dialog_id] = message_id
             await self.state_store.save_cursor(dialog_id, CursorState(last_seen_bitrix_message_id=message_id))
 
-    async def _reconcile_recent_bitrix_messages(self, application: Application, snapshot: BitrixDialogSnapshot) -> None:
+    async def _reconcile_recent_bitrix_messages(
+        self, application: Application, snapshot: BitrixDialogSnapshot, mapping: ChatMapping,
+    ) -> None:
         if not snapshot.messages:
             return
         recent_messages = sorted(snapshot.messages, key=lambda item: item.message_id)[-self.settings.bitrix_rescan_recent_messages_limit :]
         for bitrix_message in recent_messages:
             link = await self.state_store.get_link_by_bitrix_message(bitrix_message_id=bitrix_message.message_id)
-            if link is None:
+            if link is None or not self._link_matches_mapping(link, mapping):
                 continue
             logger.debug(
                 "Reconciling Bitrix message %s with Telegram message %s origin=%s update_time_unix=%s",
@@ -1092,6 +1328,10 @@ class MirrorService:
                     link.telegram_chat_id,
                 )
         except BadRequest as exc:
+            if self.settings.bitrix_event_mode == "fetch":
+                if "message to react not found" in str(exc).casefold() or "message_id_invalid" in str(exc).casefold():
+                    return
+                raise
             logger.warning(
                 "Telegram rejected reaction update for message_id=%s chat_id=%s: %s",
                 link.telegram_message_id,
@@ -1131,6 +1371,10 @@ class MirrorService:
             await self._cleanup_migrated_chat_links(old_chat_id=link.telegram_chat_id, new_chat_id=exc.new_chat_id)
             raise
         except BadRequest as exc:
+            if self.settings.bitrix_event_mode == "fetch":
+                if any(reason in str(exc).casefold() for reason in ("message is not modified", "message to edit not found")):
+                    return
+                raise
             logger.warning(
                 "Telegram rejected Bitrix edit for bitrix_message_id=%s telegram_message_id=%s chat_id=%s: %s",
                 bitrix_message.message_id,
@@ -1262,7 +1506,8 @@ class MirrorService:
             return clean
         return clean[: limit - 1] + "…"
 
-    def _build_bitrix_revision(self, bitrix_message: BitrixMessage) -> str:
+    @staticmethod
+    def _build_bitrix_revision(bitrix_message: BitrixMessage) -> str:
         digest = hashlib.sha256()
         digest.update(bitrix_message.text.encode("utf-8", errors="ignore"))
         digest.update(b"|")
@@ -1281,9 +1526,11 @@ class MirrorService:
             except asyncio.TimeoutError:
                 pass
             try:
-                deleted = await self.state_store.cleanup_old_links(
-                    max_age_seconds=self.settings.db_cleanup_max_age_seconds,
-                )
+                deleted = 0
+                if self.settings.bitrix_event_mode != "fetch":
+                    deleted = await self.state_store.cleanup_old_links(
+                        max_age_seconds=self.settings.db_cleanup_max_age_seconds,
+                    )
                 if deleted:
                     logger.info("Periodic DB cleanup: removed %s old link(s)", deleted)
                 self._cleanup_file_cache()

@@ -9,6 +9,14 @@ bitrix_cursor_state.json
 mirror_state.sqlite3
 mirror_state.sqlite3-shm
 mirror_state.sqlite3-wal
+*.secondary-*.sqlite3
+*.secondary-*.sqlite3-shm
+*.secondary-*.sqlite3-wal
+*.fetch.lock
+personal_mirror.sqlite3
+personal_mirror.sqlite3-shm
+personal_mirror.sqlite3-wal
+*.personal-fetch.lock
 bitrix.log
 
 .pytest_cache/

@@ -52,7 +52,7 @@ class BitrixMessage:
         if not isinstance(raw_message_id, int):
             return None
 
-        raw_author_id = payload.get("author_id")
+        raw_author_id = payload.get("author_id", payload.get("authorId"))
         author_id: Optional[int]
         if isinstance(raw_author_id, int):
             author_id = raw_author_id

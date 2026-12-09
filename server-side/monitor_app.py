@@ -62,6 +62,10 @@ MIRROR_INTERNAL_EVENT_PATH = os.getenv("MIRROR_INTERNAL_EVENT_PATH", "/internal/
 MIRROR_INTERNAL_WEBHOOK_SECRET = os.getenv("MIRROR_INTERNAL_WEBHOOK_SECRET", "")
 MIRROR_HTTP_HOST = os.getenv("MIRROR_HTTP_HOST", "127.0.0.1").strip() or "127.0.0.1"
 MIRROR_HTTP_PORT = int(os.getenv("MIRROR_HTTP_PORT", "8090"))
+SECONDARY_CHAT_ID = (
+    os.getenv("SECONDARY_TELEGRAM_CHAT_ID", "").strip()
+    if os.getenv("SECONDARY_BITRIX_WEBHOOK_BASE", "").strip() else ""
+)
 
 # Mapping from short key to systemd service name
 SERVICES: dict[str, str] = {
@@ -369,6 +373,27 @@ def _get_telegram_webhook_status() -> dict:
         return status
 
 
+def _get_bitrix_event_status() -> dict:
+    mode = os.getenv("BITRIX_EVENT_MODE", "legacy").lower()
+    if mode != "fetch" and not SECONDARY_CHAT_ID:
+        return {"mode": mode, "running": False}
+    try:
+        response = httpx.get(f"http://{MIRROR_HTTP_HOST}:{MIRROR_HTTP_PORT}/internal/bitrix/events",
+            headers={"X-Internal-Webhook-Secret": MIRROR_INTERNAL_WEBHOOK_SECRET}, timeout=5)
+        response.raise_for_status()
+        return response.json()
+    except Exception as exc:
+        unavailable = {"mode": mode, "running": False, "last_error": type(exc).__name__}
+        if SECONDARY_CHAT_ID:
+            unavailable["secondary"] = {
+                "mode": "fetch", "running": False, "last_error": type(exc).__name__,
+                "portal": "Дополнительный Битрикс",
+                "bitrix_dialog_id": os.getenv("SECONDARY_BITRIX_DIALOG_ID", "").strip() or "—",
+                "telegram_chat_id": SECONDARY_CHAT_ID,
+            }
+        return unavailable
+
+
 def _get_bitrix_bridge_status() -> dict:
     health_url = f"http://{MIRROR_HTTP_HOST}:{MIRROR_HTTP_PORT}/health"
     expected_event_url = f"{MIRROR_INTERNAL_BASE_URL}{MIRROR_INTERNAL_EVENT_PATH}" if MIRROR_INTERNAL_BASE_URL else ""
@@ -540,6 +565,7 @@ def api_status(_: str = Depends(_check_auth)):
         "services": {k: _get_service_info(v) for k, v in SERVICES.items()},
         "db": _get_db_stats(),
         "bitrix_bridge": _get_bitrix_bridge_status(),
+        "bitrix_events": _get_bitrix_event_status(),
         "telegram_webhook": _get_telegram_webhook_status(),
         "forwarding": _get_forwarding_status(),
         "ts": int(time.time()),
@@ -585,6 +611,8 @@ def api_get_mappings(_: str = Depends(_check_auth)):
         ).fetchall()
         result = []
         for r in rows:
+            if str(r["tg_chat_id"]) == SECONDARY_CHAT_ID:
+                continue
             row = dict(r)
             raw = row.get("topic_ids") or ""
             row["topic_ids"] = [int(t) for t in raw.split(",") if t.strip().lstrip("-").isdigit()]
@@ -598,6 +626,8 @@ def api_get_mappings(_: str = Depends(_check_auth)):
 
 @app.post("/monitor/api/mappings", status_code=201)
 def api_add_mapping(body: MappingCreate, _: str = Depends(_check_auth)):
+    if str(body.tg_chat_id) == SECONDARY_CHAT_ID:
+        raise HTTPException(status_code=409, detail="Этот Telegram-чат закреплён за вторым порталом")
     if not body.bitrix_dialog_id.strip():
         raise HTTPException(status_code=400, detail="bitrix_dialog_id не может быть пустым")
     topic_ids = _normalize_topic_ids(body.topic_ids)
@@ -884,6 +914,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     <section>
       <h2 class="text-sm font-semibold text-gray-500 uppercase tracking-wider mb-3">Bitrix Bridge</h2>
+      <div id="bitrixEventsCard" class="bg-white rounded-xl shadow p-5"></div>
       <div id="bitrixBridgeCard" class="bg-white rounded-xl shadow p-5">
         <div class="text-sm text-gray-400">Загрузка…</div>
       </div>
@@ -1080,6 +1111,7 @@ async function loadStatus() {
     renderForwarding(data.forwarding || {});
     renderServices(data.services || {});
     renderBitrixBridge(data.bitrix_bridge || {});
+    renderBitrixEvents(data.bitrix_events || {});
     renderTelegramWebhook(data.telegram_webhook || {});
     renderStats(data.db || {});
     const t = new Date(data.ts * 1000).toLocaleTimeString();
@@ -1148,6 +1180,28 @@ async function toggleForwarding(enabled) {
   } finally {
     if (btn) btn.disabled = false;
   }
+}
+
+function renderBitrixEvents(info) {
+  const card = document.getElementById('bitrixEventsCard');
+  const portals = [info, info.secondary].filter(item => item && item.mode === 'fetch');
+  if (!portals.length) { card.classList.add('hidden'); return; }
+  card.classList.remove('hidden');
+  const when = value => value ? new Date(value * 1000).toLocaleString() : 'ещё не было';
+  card.innerHTML = portals.map(info => {
+    const states = info.states || {};
+    const errors = (info.errors || []).map(e => `#${e.event_id} ${e.dialog_id}: ${e.state} ${e.last_error}`).join('; ');
+    const portal = info.portal || 'Основной Битрикс';
+    const route = info.portal ? ` · ${info.bitrix_dialog_id} ↔ ${info.telegram_chat_id}` : '';
+    return `<section class="mb-4 last:mb-0">
+    <h3 class="font-semibold text-gray-800">${escHtml(portal + route)} · fetch</h3>
+    <p class="mt-2 text-sm">${info.running ? 'Получатель работает' : 'Получатель остановлен'} · В очереди: ${escHtml(String(info.queue_size || 0))}</p>
+    <p class="mt-2 text-sm">Последнее получение: ${escHtml(when(info.last_fetch_at))}</p>
+    <p class="text-sm">Последняя обработка: ${escHtml(when(info.last_processed_at))}</p>
+    <p class="mt-2 text-sm">Требуют сверки: ${escHtml(String(states.uncertain || 0))} · Заблокированы: ${escHtml(String(states.blocked || 0))}</p>
+    <p class="mt-2 text-sm text-red-700">${escHtml(info.last_error || errors || '')}</p>
+    <p class="mt-2 text-xs text-gray-500">Реакции на сообщения сотрудников: ${info.employee_reactions === 'message_get' ? 'сверка по ID' : 'не зеркалируются'}. Последняя сверка: ${escHtml(when((info.reaction_reconciliation || {}).last_scan_at))}. ${escHtml((info.reaction_reconciliation || {}).last_error || '')}</p></section>`;
+  }).join('');
 }
 
 function renderBitrixBridge(info) {

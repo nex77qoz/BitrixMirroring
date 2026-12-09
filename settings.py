@@ -4,6 +4,7 @@ import os
 import sqlite3 as _sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path as _Path
+from urllib.parse import urlsplit
 from typing import Optional
 
 
@@ -187,19 +188,52 @@ class Settings:
     telegram_webhook_drop_pending_updates: bool
     telegram_webhook_strict_verify: bool
 
-    @staticmethod
-    def from_env() -> "Settings":
-        telegram_bot_token = _read_env("TELEGRAM_BOT_TOKEN")
-        bitrix_webhook_base = _read_env("BITRIX_WEBHOOK_BASE").rstrip("/")
-        if not bitrix_webhook_base.startswith(("http://", "https://")):
-            raise ValueError("BITRIX_WEBHOOK_BASE must start with http:// or https://")
+    bitrix_bot_token: str = ""
+    bitrix_event_mode: str = "legacy"
+    bitrix_event_poll_seconds: float = 2.0
+    bitrix_event_batch_size: int = 50
+    bitrix_event_workers: int = 2
+    bitrix_event_queue_limit: int = 10000
+    bitrix_reaction_policy: str = "unconfirmed"
+    bitrix_reaction_poll_seconds: float = 60.0
+    bitrix_reaction_scan_limit: int = 100
 
-        bitrix_bot_id = _parse_int("BITRIX_BOT_ID", minimum=1)
-        bitrix_bot_client_id = _read_env("BITRIX_BOT_CLIENT_ID")
+    @staticmethod
+    def from_env(*, personal_only: bool = False) -> "Settings":
+        telegram_bot_token = _read_env("TELEGRAM_BOT_TOKEN")
+        bitrix_webhook_base = ""
+        bitrix_bot_id = 0
+        bitrix_bot_client_id = ""
+        bitrix_bot_token = ""
+        bitrix_event_mode = "legacy" if personal_only else _read_env("BITRIX_EVENT_MODE", "legacy").lower()
+        if not personal_only:
+            bitrix_webhook_base = _read_env("BITRIX_WEBHOOK_BASE").rstrip("/")
+            bitrix_bot_id = _parse_int("BITRIX_BOT_ID", minimum=1)
+            bitrix_bot_client_id = _read_env("BITRIX_BOT_CLIENT_ID", "")
+            bitrix_bot_token = _read_env("BITRIX_BOT_TOKEN", "")
+            legacy_credentials = bitrix_event_mode == "legacy" and not bitrix_bot_token and bool(bitrix_bot_client_id)
+            allowed_schemes = ("https", "http") if legacy_credentials else ("https",)
+            parsed_base = urlsplit(bitrix_webhook_base)
+            if parsed_base.scheme not in allowed_schemes or not parsed_base.hostname or parsed_base.query or parsed_base.fragment:
+                raise ValueError("BITRIX_WEBHOOK_BASE must be a base HTTPS URL without query or fragment")
+            if legacy_credentials:
+                bitrix_bot_token = bitrix_bot_client_id
+            if not bitrix_bot_token:
+                raise ValueError("BITRIX_BOT_TOKEN is required: use the botToken set at imbot.v2 registration; CLIENT_ID is not a bot token")
+        if bitrix_event_mode not in {"legacy", "fetch"}:
+            raise ValueError("BITRIX_EVENT_MODE must be legacy or fetch")
+        reaction_policy = _read_env("BITRIX_REACTION_POLICY", "unconfirmed").lower()
+        if reaction_policy not in {"unconfirmed", "bot_only", "message_get"}:
+            raise ValueError("BITRIX_REACTION_POLICY must be unconfirmed, bot_only or message_get")
+        if bitrix_event_mode == "fetch" and reaction_policy == "unconfirmed":
+            raise ValueError("Fetch requires an explicit BITRIX_REACTION_POLICY: message_get for targeted reconciliation or bot_only to accept limited coverage")
+        event_batch_size = _parse_int("BITRIX_EVENT_BATCH_SIZE", "50", minimum=1)
+        if event_batch_size > 1000:
+            raise ValueError("BITRIX_EVENT_BATCH_SIZE must be <= 1000")
 
         mirror_state_db_path = _read_env("MIRROR_STATE_DB_PATH", "mirror_state.sqlite3")
 
-        chat_mappings = _load_db_chat_mappings(mirror_state_db_path)
+        chat_mappings = () if personal_only else _load_db_chat_mappings(mirror_state_db_path)
 
         enable_socks5_proxy = _parse_bool("ENABLE_SOCKS5_PROXY", "false")
         socks5_proxy_url = _read_env("SOCKS5_PROXY_URL", "") or None
@@ -210,13 +244,13 @@ class Settings:
 
         mirror_http_host = _read_env("MIRROR_HTTP_HOST", "127.0.0.1")
         mirror_http_port = _parse_int("MIRROR_HTTP_PORT", "8090", minimum=1)
-        bitrix_webhook_bridge_enabled = _parse_bool("BITRIX_WEBHOOK_BRIDGE_ENABLED", "false")
+        bitrix_webhook_bridge_enabled = not personal_only and _parse_bool("BITRIX_WEBHOOK_BRIDGE_ENABLED", "false")
         mirror_internal_event_path = _read_env("MIRROR_INTERNAL_EVENT_PATH", "/internal/bitrix/event")
         if not mirror_internal_event_path.startswith("/"):
             mirror_internal_event_path = f"/{mirror_internal_event_path}"
         mirror_internal_webhook_secret = _read_env("MIRROR_INTERNAL_WEBHOOK_SECRET", "") or None
-        if bitrix_webhook_bridge_enabled and not mirror_internal_webhook_secret:
-            raise ValueError("MIRROR_INTERNAL_WEBHOOK_SECRET is required when BITRIX_WEBHOOK_BRIDGE_ENABLED=true")
+        if (bitrix_webhook_bridge_enabled or bitrix_event_mode == "fetch") and not mirror_internal_webhook_secret:
+            raise ValueError("MIRROR_INTERNAL_WEBHOOK_SECRET is required for bridge/fetch diagnostics")
 
         telegram_webhook_enabled = _parse_bool("TELEGRAM_WEBHOOK_ENABLED", "false")
         telegram_webhook_path = _read_env("TELEGRAM_WEBHOOK_PATH", "/telegram/webhook")
@@ -239,6 +273,15 @@ class Settings:
             bitrix_webhook_base=bitrix_webhook_base,
             bitrix_bot_id=bitrix_bot_id,
             bitrix_bot_client_id=bitrix_bot_client_id,
+            bitrix_bot_token=bitrix_bot_token,
+            bitrix_event_mode=bitrix_event_mode,
+            bitrix_event_poll_seconds=_parse_float("BITRIX_EVENT_POLL_SECONDS", "2", minimum=0.1),
+            bitrix_event_batch_size=event_batch_size,
+            bitrix_event_workers=_parse_int("BITRIX_EVENT_WORKERS", "2", minimum=1),
+            bitrix_event_queue_limit=_parse_int("BITRIX_EVENT_QUEUE_LIMIT", "10000", minimum=1),
+            bitrix_reaction_policy=reaction_policy,
+            bitrix_reaction_poll_seconds=_parse_float("BITRIX_REACTION_POLL_SECONDS", "60", minimum=1),
+            bitrix_reaction_scan_limit=_parse_int("BITRIX_REACTION_SCAN_LIMIT", "100", minimum=1),
             chat_mappings=chat_mappings,
             prefix_with_chat_title=_parse_bool("PREFIX_WITH_CHAT_TITLE", "false"),
             prefix_with_sender=_parse_bool("PREFIX_WITH_SENDER", "true"),

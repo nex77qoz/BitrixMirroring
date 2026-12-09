@@ -10,7 +10,15 @@ limit_req_zone $binary_remote_addr zone=monitor:10m rate=10r/s;
 server {
     listen 80;
     server_name bot.example.com;
-    return 301 https://$host$request_uri;
+    location ^~ /bitrix/oauth/callback {
+        access_log off;
+        error_log /dev/null emerg;
+        return 404;
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
 }
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -31,11 +39,12 @@ server {
     ssl_session_tickets off;
 
     # ── Security headers ──────────────────────────────────────────────────
+    set $referrer_policy "strict-origin-when-cross-origin";
     add_header Strict-Transport-Security "max-age=63072000; includeSubDomains; preload" always;
     add_header X-Content-Type-Options    nosniff always;
     add_header X-Frame-Options           DENY always;
     add_header X-XSS-Protection          "1; mode=block" always;
-    add_header Referrer-Policy           "strict-origin-when-cross-origin" always;
+    add_header Referrer-Policy           $referrer_policy always;
     add_header Permissions-Policy        "camera=(), microphone=(), geolocation=()" always;
 
     # ── Upload limits (100 MB) ────────────────────────────────────────────
@@ -63,6 +72,23 @@ server {
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # OAuth callback and its variants may carry a code and state.
+    location = /bitrix/oauth/callback {
+        access_log off;
+        error_log /dev/null emerg;
+        set $referrer_policy "no-referrer";
+        proxy_hide_header Referrer-Policy;
+        proxy_pass http://127.0.0.1:8090/bitrix/oauth/callback;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location ^~ /bitrix/oauth/callback {
+        access_log off;
+        error_log /dev/null emerg;
+        return 404;
     }
 
     # ── Monitoring dashboard — restricted by IP ───────────────────────────

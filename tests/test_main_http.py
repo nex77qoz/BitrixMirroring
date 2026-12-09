@@ -44,6 +44,21 @@ class MainHttpTestCase(unittest.TestCase):
         response = self.client.get("/internal/forwarding")
         self.assertEqual(response.status_code, 403)
 
+    def test_event_diagnostics_require_secret(self):
+        self.assertEqual(self.client.get("/internal/bitrix/events").status_code, 403)
+        self.mirror.event_status = AsyncMock(return_value={"mode": "fetch", "queue_size": 2})
+        response = self.client.get("/internal/bitrix/events", headers={
+            "X-Internal-Webhook-Secret": self.settings.mirror_internal_webhook_secret})
+        self.assertEqual(response.json()["queue_size"], 2)
+
+    def test_fetch_rejects_legacy_bridge(self):
+        import dataclasses
+        settings = dataclasses.replace(self.settings, bitrix_event_mode="fetch")
+        client = TestClient(_build_http_app(settings, self.application, self.mirror))
+        response = client.post(settings.mirror_internal_event_path, json={"dialog_id": "chat42"})
+        self.assertEqual(response.status_code, 409)
+        self.mirror.schedule_bitrix_dialog_sync.assert_not_awaited()
+
     def test_forwarding_toggle_calls_mirror(self) -> None:
         response = self.client.post(
             "/internal/forwarding",
@@ -96,3 +111,17 @@ class MainHttpTestCase(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         de_json.assert_called_once()
         self.application.process_update.assert_awaited_once_with(fake_update)
+
+    def test_secondary_startup_requests_retry_only_for_its_telegram_group(self):
+        self.application.bot_data["secondary_portal"] = SimpleNamespace(
+            mapping=SimpleNamespace(tg_chat_id=-10042), ready=False,
+        )
+        for group, expected_status in [(-10042, 503), (-10043, 200)]:
+            update = SimpleNamespace(effective_chat=SimpleNamespace(id=group))
+            with patch("main.Update.de_json", return_value=update):
+                response = self.client.post(
+                    self.settings.telegram_webhook_path, json={"update_id": 1},
+                    headers={"X-Telegram-Bot-Api-Secret-Token": self.settings.telegram_webhook_secret},
+                )
+            self.assertEqual(response.status_code, expected_status)
+        self.application.process_update.assert_awaited_once_with(update)

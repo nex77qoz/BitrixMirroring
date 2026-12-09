@@ -99,6 +99,58 @@ ask_input() {
     printf -v "$var" '%s' "$value"
 }
 
+is_domain_candidate() {
+    local domain="${1,,}" label
+    [[ ${#domain} -le 253 && "$domain" == *.* ]] || return 1
+    [[ "$domain" != .* && "$domain" != *. && "$domain" != *..* ]] || return 1
+    [[ "$domain" != *[!0-9.]* ]] && return 1
+    case "$domain" in
+        localhost|*.localhost|*.local|*.internal|*.localdomain) return 1 ;;
+    esac
+    local -a labels
+    IFS='.' read -r -a labels <<< "$domain"
+    for label in "${labels[@]}"; do
+        [[ ${#label} -le 63 && "$label" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] || return 1
+    done
+}
+
+detect_server_domain() {
+    local candidate
+    # Only inspect this application's config, not unrelated nginx sites.
+    if [[ -f "$NGINX_CONF" ]]; then
+        while IFS= read -r candidate; do
+            candidate="${candidate%.}"
+            if is_domain_candidate "$candidate"; then
+                printf '%s' "$candidate"
+                return 0
+            fi
+        done < <(awk '/^[[:space:]]*server_name[[:space:]]/ {
+            sub(/#.*/, ""); gsub(/;/, " ")
+            for (i = 2; i <= NF; i++) print $i
+        }' "$NGINX_CONF")
+    fi
+
+    candidate="$(hostname -f 2>/dev/null || true)"
+    candidate="${candidate%.}"
+    if is_domain_candidate "$candidate"; then
+        printf '%s' "$candidate"
+    fi
+    return 0
+}
+
+ask_server_domain() {
+    # Explicit configuration always wins; detected names remain editable defaults.
+    DOMAIN="${DOMAIN:-${APP_DOMAIN:-}}"
+    local detected_domain=""
+    if [[ -z "$DOMAIN" ]]; then
+        detected_domain="$(detect_server_domain)"
+        if [[ -n "$detected_domain" ]]; then
+            print_info "Найден домен: $detected_domain. Enter — использовать, или введите другой."
+        fi
+    fi
+    ask_input DOMAIN "Домен сервера (например: bot.example.com)" "$detected_domain"
+}
+
 ask_optional() {
     local var="$1" prompt="$2"
     eval "local existing=\${$var-}"
@@ -469,18 +521,35 @@ step_collect_config() {
     done
 
     # Domain
-    ask_input DOMAIN "Домен сервера (например: bot.example.com)"
+    ask_server_domain
     APP_DOMAIN="$DOMAIN"
     BOT_HANDLER_URL="https://${DOMAIN}/bitrix/bot"
     TELEGRAM_WEBHOOK_PUBLIC_URL="https://${DOMAIN}"
     TELEGRAM_WEBHOOK_PATH="/telegram/webhook"
     print_info "URL обработчика бота: ${BOLD}${BOT_HANDLER_URL}${RESET}"
-    print_info "Укажите этот URL при регистрации бота в Битрикс (поле handler_url)"
+    print_info "Этот URL нужен только для прежнего режима webhook; fetch не требует обработчика событий Битрикс."
     print_info "URL Telegram webhook: ${BOLD}${TELEGRAM_WEBHOOK_PUBLIC_URL}${TELEGRAM_WEBHOOK_PATH}${RESET}"
 
     # Bot IDs
     ask_input BITRIX_BOT_ID    "ID бота в Битрикс (BOT_ID)"
-    ask_input BITRIX_BOT_CLIENT_ID "Client ID бота в Битрикс (CLIENT_ID)"
+    ask_secret BITRIX_BOT_TOKEN "Отдельный botToken бота imbot.v2 (не CLIENT_ID)"
+    ask_input BITRIX_EVENT_MODE "Получение событий Битрикс: legacy или fetch" "legacy"
+    if [[ "$BITRIX_EVENT_MODE" != legacy && "$BITRIX_EVENT_MODE" != fetch ]]; then
+        print_error "BITRIX_EVENT_MODE должен быть legacy или fetch"
+        exit 1
+    fi
+    BITRIX_REACTION_POLICY="${BITRIX_REACTION_POLICY:-unconfirmed}"
+    if [[ "$BITRIX_EVENT_MODE" == fetch ]]; then
+        print_warn "Fetch требует supervisor, зарегистрированного через imbot.v2, с eventMode=fetch."
+        print_info "message_get сверяет 👍 по ID связанных сообщений методами бота; это дополнительные REST-запросы."
+        print_warn "bot_only оставляет реакции на сообщения сотрудников без зеркалирования."
+        ask_input BITRIX_REACTION_POLICY_ACK "Реакции: message_get или bot_only" "message_get"
+        if [[ "$BITRIX_REACTION_POLICY_ACK" != bot_only && "$BITRIX_REACTION_POLICY_ACK" != message_get ]]; then
+            print_error "Укажите message_get или bot_only."
+            exit 1
+        fi
+        BITRIX_REACTION_POLICY="$BITRIX_REACTION_POLICY_ACK"
+    fi
 
     # Email for SSL certificate (acme.sh)
     ask_input ACME_EMAIL "Email для получения уведомлений от Let's Encrypt"
@@ -521,7 +590,11 @@ step_collect_config() {
 
     ask_secret TELEGRAM_WEBHOOK_SECRET "Секретный токен для Telegram-вебхука"
 
-    BITRIX_WEBHOOK_BRIDGE_ENABLED="true"
+    if [[ "$BITRIX_EVENT_MODE" == fetch ]]; then
+        BITRIX_WEBHOOK_BRIDGE_ENABLED="false"
+    else
+        BITRIX_WEBHOOK_BRIDGE_ENABLED="true"
+    fi
     MIRROR_INTERNAL_WEBHOOK_SECRET="${TELEGRAM_WEBHOOK_SECRET}"
 
     MIRROR_HTTP_HOST="127.0.0.1"
@@ -570,13 +643,21 @@ TELEGRAM_WEBHOOK_ENABLED=${TELEGRAM_WEBHOOK_ENABLED}
 TELEGRAM_WEBHOOK_PUBLIC_URL=$(env_escape "${TELEGRAM_WEBHOOK_PUBLIC_URL}")
 TELEGRAM_WEBHOOK_PATH=$(env_escape "${TELEGRAM_WEBHOOK_PATH}")
 TELEGRAM_WEBHOOK_SECRET=$(env_escape "${TELEGRAM_WEBHOOK_SECRET:-}")
-TELEGRAM_WEBHOOK_DROP_PENDING_UPDATES=true
+TELEGRAM_WEBHOOK_DROP_PENDING_UPDATES=${TELEGRAM_WEBHOOK_DROP_PENDING_UPDATES:-false}
 TELEGRAM_WEBHOOK_STRICT_VERIFY=true
 
 # Bitrix
 BITRIX_WEBHOOK_BASE=$(env_escape "${BITRIX_WEBHOOK_BASE}")
 BITRIX_BOT_ID=$(env_escape "${BITRIX_BOT_ID}")
-BITRIX_BOT_CLIENT_ID=$(env_escape "${BITRIX_BOT_CLIENT_ID}")
+BITRIX_BOT_TOKEN=$(env_escape "${BITRIX_BOT_TOKEN}")
+BITRIX_EVENT_MODE=${BITRIX_EVENT_MODE}
+BITRIX_REACTION_POLICY=${BITRIX_REACTION_POLICY}
+BITRIX_REACTION_POLL_SECONDS=60
+BITRIX_REACTION_SCAN_LIMIT=100
+BITRIX_EVENT_POLL_SECONDS=2
+BITRIX_EVENT_BATCH_SIZE=50
+BITRIX_EVENT_WORKERS=2
+BITRIX_EVENT_QUEUE_LIMIT=10000
 
 # Мгновенный Bitrix -> Telegram bridge
 BITRIX_WEBHOOK_BRIDGE_ENABLED=${BITRIX_WEBHOOK_BRIDGE_ENABLED}
@@ -641,6 +722,14 @@ EOF
 # ──────────────────────────────────────────────────────────────────────────────
 # STEP 7a — Obtain SSL certificate via acme.sh
 # ──────────────────────────────────────────────────────────────────────────────
+step_validate_bitrix_bot() {
+    print_step "Проверка регистрации и авторизации бота Битрикс"
+    if ! "$VENV/bin/python" "$INSTALL_DIR/bitrix_preflight.py" --env-file "$ENV_FILE"; then
+        print_error "Проверка бота не пройдена. Сервисы не переключены. Проверьте BITRIX_BOT_TOKEN, тип и режим регистрации."
+        exit 1
+    fi
+}
+
 step_setup_ssl() {
     print_step "Получение SSL-сертификата через acme.sh (Let's Encrypt)"
 
@@ -789,6 +878,13 @@ server {
     # Upload limit (100 MB)
     client_max_body_size 100m;
 
+    # OAuth callback requests are HTTPS-only and may contain a code and state.
+    location ^~ /bitrix/oauth/callback {
+        access_log off;
+        error_log /dev/null emerg;
+        return 404;
+    }
+
     location /bitrix/bot {
         limit_req zone=webhook burst=50 nodelay;
         limit_req_status 429;
@@ -835,7 +931,7 @@ ${monitor_ip_block}
     }
 }
 EOF
-        print_warn "nginx настроен на HTTP (без SSL). Для добавления HTTPS выполните: sudo bash ${INSTALL_DIR}/install.sh --renew-ssl"
+        print_warn "nginx настроен на HTTP (без SSL). Для настройки HTTPS см. ${INSTALL_DIR}/DEPLOYMENT.md."
     else
         # HTTPS config with full security
         cat > "$NGINX_CONF" << EOF
@@ -847,7 +943,16 @@ limit_req_zone \$binary_remote_addr zone=monitor:10m rate=10r/s;
 server {
     listen 80;
     server_name ${DOMAIN};
-    return 301 https://\$host\$request_uri;
+
+    location ^~ /bitrix/oauth/callback {
+        access_log off;
+        error_log /dev/null emerg;
+        return 404;
+    }
+
+    location / {
+        return 301 https://\$host\$request_uri;
+    }
 }
 
 # HTTPS
@@ -866,15 +971,33 @@ server {
     ssl_session_tickets off;
 
     # Security headers
+    set \$referrer_policy "strict-origin-when-cross-origin";
     add_header Strict-Transport-Security "max-age=63072000; includeSubDomains; preload" always;
     add_header X-Content-Type-Options    nosniff always;
     add_header X-Frame-Options           DENY always;
     add_header X-XSS-Protection          "1; mode=block" always;
-    add_header Referrer-Policy           "strict-origin-when-cross-origin" always;
+    add_header Referrer-Policy           \$referrer_policy always;
     add_header Permissions-Policy        "camera=(), microphone=(), geolocation=()" always;
 
     # Upload limit (100 MB)
     client_max_body_size 100m;
+
+    location = /bitrix/oauth/callback {
+        access_log off;
+        error_log /dev/null emerg;
+        set \$referrer_policy "no-referrer";
+        proxy_hide_header Referrer-Policy;
+        proxy_pass http://127.0.0.1:8090/bitrix/oauth/callback;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+    }
+
+    # Reject callback variants without a redirect or query in the logs.
+    location ^~ /bitrix/oauth/callback {
+        access_log off;
+        error_log /dev/null emerg;
+        return 404;
+    }
 
     location /bitrix/bot {
         limit_req zone=webhook burst=50 nodelay;
@@ -1279,7 +1402,7 @@ step_health_checks() {
     fi
 
     # Main mirror internal /health endpoint
-    if [[ "${BITRIX_WEBHOOK_BRIDGE_ENABLED:-false}" == "true" || "${TELEGRAM_WEBHOOK_ENABLED:-false}" == "true" ]]; then
+    if [[ "${BITRIX_WEBHOOK_BRIDGE_ENABLED:-false}" == "true" || "${TELEGRAM_WEBHOOK_ENABLED:-false}" == "true" || "${BITRIX_EVENT_MODE:-legacy}" == "fetch" ]]; then
         health_body=$(curl -s --max-time 5 http://127.0.0.1:${MIRROR_HTTP_PORT:-8090}/health 2>/dev/null || true)
         code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 5 http://127.0.0.1:${MIRROR_HTTP_PORT:-8090}/health 2>/dev/null || echo "000")
         if [[ "$code" == "200" ]]; then
@@ -1313,7 +1436,21 @@ step_health_checks() {
         -X POST http://127.0.0.1:8081/bitrix/bot \
         -H "Content-Type: application/json" \
         -d '{}' 2>/dev/null || echo "000")
-    if [[ "$code" == "200" || "$code" == "403" ]]; then
+    if [[ "${BITRIX_EVENT_MODE:-legacy}" == fetch ]]; then
+        if [[ "$code" == "410" ]]; then
+            print_ok "Legacy endpoint /bitrix/bot отключён: события получает fetch (HTTP 410)"
+        else
+            print_error "В режиме fetch обработчик /bitrix/bot должен вернуть 410 (получен $code)"
+            all_ok=false
+        fi
+        if ! printf 'X-Internal-Webhook-Secret: %s\n' "${MIRROR_INTERNAL_WEBHOOK_SECRET:-}" |
+            curl -fsS --max-time 5 -H @- "http://127.0.0.1:${MIRROR_HTTP_PORT:-8090}/internal/bitrix/events" |
+            "$VENV/bin/python" -c 'import json, sys; data = json.load(sys.stdin); sys.exit(0 if data.get("mode") == "fetch" and data.get("running") is True else 1)'
+        then
+            print_error "Потребитель очереди событий Bitrix не запущен"
+            all_ok=false
+        fi
+    elif [[ "$code" == "200" || "$code" == "403" ]]; then
         print_ok "Endpoint /bitrix/bot доступен (HTTP $code)"
     else
         print_error "Endpoint /bitrix/bot недоступен (HTTP $code)"
@@ -1402,7 +1539,10 @@ print_summary() {
     if [[ "$SKIP_SSL" == true ]]; then
         scheme="http"
     fi
-    echo -e "    Обработчик бота:   ${CYAN}${scheme}://${DOMAIN}/bitrix/bot${RESET}"
+    echo -e "    События Битрикс:   ${CYAN}${BITRIX_EVENT_MODE:-legacy}${RESET}"
+    if [[ "${BITRIX_EVENT_MODE:-legacy}" != fetch ]]; then
+        echo -e "    Обработчик бота:   ${CYAN}${scheme}://${DOMAIN}/bitrix/bot${RESET}"
+    fi
     if [[ "${TELEGRAM_WEBHOOK_ENABLED:-false}" == "true" ]]; then
         echo -e "    Telegram webhook:  ${CYAN}${scheme}://${DOMAIN}${TELEGRAM_WEBHOOK_PATH}${RESET}"
     fi
@@ -1469,27 +1609,23 @@ do_update() {
         fi
     done
 
-    # ── git pull ───────────────────────────────────────────────────────────────
+    # Проверяем код upstream из временного каталога до замены рабочей копии.
     git config --global --add safe.directory "$INSTALL_DIR" 2>/dev/null || true
     print_info "Получение обновлений из репозитория..."
-    local _pull_output _pull_exit
-    _pull_output=$(git -C "$INSTALL_DIR" pull 2>&1) || _pull_exit=$?
-    log "CMD: git -C $INSTALL_DIR pull"
-    log "OUTPUT: $_pull_output"
-    # Show output line-by-line so user can see what happened
-    while IFS= read -r _line; do
-        print_info "git: $_line"
-    done <<< "$_pull_output"
-    if [[ "${_pull_exit:-0}" -ne 0 ]]; then
-        print_error "git pull завершился с ошибкой — подробности: $LOG_FILE"
+    run_cmd git -C "$INSTALL_DIR" fetch
+    local candidate_dir candidate_commit
+    candidate_commit=$(git -C "$INSTALL_DIR" rev-parse --verify '@{upstream}') || exit 1
+    candidate_dir=$(mktemp -d)
+    if ! (
+        trap 'rm -rf -- "$candidate_dir"' EXIT
+        set -o pipefail
+        git -C "$INSTALL_DIR" archive "$candidate_commit" | tar -x -C "$candidate_dir" &&
+        "$VENV/bin/python" "$candidate_dir/bitrix_preflight.py" --env-file "$ENV_FILE"
+    ); then
+        print_error "Проверка обновления не пройдена. Текущий код и зависимости сохранены."
         exit 1
     fi
-    if echo "$_pull_output" | grep -q "Already up to date"; then
-        print_warn "В репозитории нет новых изменений (Already up to date)."
-        print_warn "Убедитесь, что git push был сделан в правильный remote и ветку."
-    else
-        print_ok "Код бота обновлён из репозитория"
-    fi
+    run_cmd git -C "$INSTALL_DIR" merge --ff-only "$candidate_commit"
 
     # ── Python-зависимости ────────────────────────────────────────────────────
     run_cmd "$VENV/bin/pip" install --upgrade pip
@@ -1688,6 +1824,7 @@ main() {
             step_configure_ssh
             step_collect_config
             step_write_env
+            step_validate_bitrix_bot
             step_setup_ssl
             step_configure_nginx
             step_create_services

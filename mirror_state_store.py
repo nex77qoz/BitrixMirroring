@@ -76,8 +76,8 @@ class MirrorStateStore:
         self,
         *,
         bitrix_message_id: int,
-        bitrix_liked_by_bot: bool,
-        last_seen_bitrix_likes: str,
+        bitrix_liked_by_bot: bool | None = None,
+        last_seen_bitrix_likes: str | None = None,
     ) -> None:
         await asyncio.to_thread(
             self._update_reaction_state_sync,
@@ -544,20 +544,20 @@ class MirrorStateStore:
     def _update_reaction_state_sync(
         self,
         bitrix_message_id: int,
-        bitrix_liked_by_bot: bool,
-        last_seen_bitrix_likes: str,
+        bitrix_liked_by_bot: bool | None,
+        last_seen_bitrix_likes: str | None,
     ) -> None:
         now = int(time.time())
         with self._connect() as connection:
             connection.execute(
                 """
                 UPDATE message_links
-                SET bitrix_liked_by_bot = ?,
-                    last_seen_bitrix_likes = ?,
+                SET bitrix_liked_by_bot = COALESCE(?, bitrix_liked_by_bot),
+                    last_seen_bitrix_likes = COALESCE(?, last_seen_bitrix_likes),
                     updated_at_unix = ?
                 WHERE bitrix_message_id = ?
                 """,
-                (int(bitrix_liked_by_bot), last_seen_bitrix_likes, now, bitrix_message_id),
+                (bitrix_liked_by_bot, last_seen_bitrix_likes, now, bitrix_message_id),
             )
             connection.commit()
 
@@ -676,6 +676,25 @@ class MirrorStateStore:
             connection.execute("DELETE FROM pending_connections WHERE token = ?", (token,))
             connection.commit()
             return True
+
+    async def recent_message_links(self, telegram_chat_id: int, limit: int) -> tuple[MessageMirrorLink, ...]:
+        def read():
+            with self._connect() as connection:
+                rows = connection.execute("SELECT telegram_chat_id, telegram_message_id, bitrix_message_id, "
+                    "origin, telegram_message_date_unix, bitrix_author_id, last_seen_bitrix_revision, "
+                    "created_at_unix, updated_at_unix, bitrix_liked_by_bot, last_seen_bitrix_likes, "
+                    "telegram_message_thread_id FROM message_links WHERE telegram_chat_id=? "
+                    "ORDER BY bitrix_message_id DESC LIMIT ?", (telegram_chat_id, limit)).fetchall()
+                return tuple(self._row_to_link(row) for row in rows)
+        return await asyncio.to_thread(read)
+
+    async def mapping_created_at(self, dialog_id: str) -> int:
+        def read():
+            with self._connect() as connection:
+                row = connection.execute("SELECT created_at_unix FROM chat_mappings WHERE bitrix_dialog_id=?",
+                                         (dialog_id,)).fetchone()
+                return int(row[0]) if row else 0
+        return await asyncio.to_thread(read)
 
     async def load_all_chat_mappings(self) -> tuple[ChatMapping, ...]:
         return await asyncio.to_thread(self._load_all_chat_mappings_sync)

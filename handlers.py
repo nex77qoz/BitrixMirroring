@@ -175,14 +175,21 @@ async def cmd_whereami(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     _bot_reply_ids.setdefault(chat.id, []).append(sent.message_id)
 
 
+def _mirror_for_chat(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> MirrorService | None:
+    bot_data = context.application.bot_data
+    secondary = bot_data.get("secondary_portal")
+    if secondary is not None and chat_id == secondary.mapping.tg_chat_id:
+        return secondary.mirror if secondary.ready else None
+    return bot_data["mirror_service"]
+
+
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
     if not message:
         return
 
-    mirror: MirrorService = context.application.bot_data["mirror_service"]
-
-    if not mirror.settings.sync_telegram_to_bitrix:
+    mirror = _mirror_for_chat(context, message.chat_id)
+    if mirror is None or not mirror.settings.sync_telegram_to_bitrix:
         return
 
     if message.from_user and message.from_user.is_bot:
@@ -266,9 +273,8 @@ async def on_edited_message(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if not message:
         return
 
-    mirror: MirrorService = context.application.bot_data["mirror_service"]
-
-    if not mirror.settings.sync_telegram_to_bitrix:
+    mirror = _mirror_for_chat(context, message.chat_id)
+    if mirror is None or not mirror.settings.sync_telegram_to_bitrix:
         return
 
     if message.from_user and message.from_user.is_bot:
@@ -302,9 +308,8 @@ async def on_message_reaction(update: Update, context: ContextTypes.DEFAULT_TYPE
     if not reaction:
         return
 
-    mirror: MirrorService = context.application.bot_data["mirror_service"]
-
-    if not mirror.settings.sync_telegram_to_bitrix:
+    mirror = _mirror_for_chat(context, reaction.chat.id)
+    if mirror is None or not mirror.settings.sync_telegram_to_bitrix:
         return
 
     if reaction.user and reaction.user.is_bot:
@@ -344,6 +349,10 @@ async def cmd_connect(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     mirror: MirrorService = context.application.bot_data["mirror_service"]
+    secondary = context.application.bot_data.get("secondary_portal")
+    if secondary is not None and chat.id == secondary.mapping.tg_chat_id:
+        await msg.reply_text("Этот чат закреплён за вторым порталом в настройках сервера.")
+        return
     args = context.args or []
     
     if len(args) == 2:
@@ -413,6 +422,10 @@ async def cmd_disconnect(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     is_forum = getattr(chat, "is_forum", False)
     topic_id = msg.message_thread_id if is_forum else None
+    secondary = context.application.bot_data.get("secondary_portal")
+    if secondary is not None and chat.id == secondary.mapping.tg_chat_id:
+        await msg.reply_text("Связка второго портала управляется в настройках сервера.")
+        return
     removed = await mirror.disconnect_mapping(chat.id, topic_id)
     if removed:
         thread_info = f" (ветка #{topic_id})" if topic_id else ""

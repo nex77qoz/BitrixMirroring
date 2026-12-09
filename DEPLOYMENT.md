@@ -1,3 +1,5 @@
+> Для пилота `supervisor`/`imbot.v2` используйте [IMBOT_V2_MIGRATION.md](IMBOT_V2_MIGRATION.md). Ниже сохранена схема трёх процессов; периодический обход истории относится только к `BITRIX_EVENT_MODE=legacy`.
+
 # Инструкция по развёртыванию Telegram ↔ Bitrix бота
 
 Документ описывает развёртывание **всех серверных компонентов проекта** из одного репозитория:
@@ -16,7 +18,7 @@
 - `requirements.txt` — общие Python-зависимости для всех процессов. 
 - `env.example` — полный пример `.env` для локального и серверного запуска. 
 - `server-side/bitrix-bot.env.example` — серверный шаблон `.env` с абсолютными путями. 
-- `server-side/nginx` — шаблон конфигурации NGINX, который проксирует `/bitrix/bot`, `/telegram/webhook` и `/monitor`. 
+- `server-side/nginx` — шаблон конфигурации NGINX для `/bitrix/bot`, `/telegram/webhook`, `/bitrix/oauth/callback` и `/monitor`.
 - `server-side/bitrix-bot.service` — systemd unit для webhook-процесса. 
 - `server-side/bitrix-telegram-mirror.service` — systemd unit для Telegram polling-процесса. 
 - `server-side/bitrix-monitor.service` — systemd unit для monitoring dashboard. 
@@ -35,6 +37,7 @@
    Принимает внешний HTTP(S)-трафик и проксирует:
    - `/bitrix/bot` → `127.0.0.1:8081`
     - `/telegram/webhook` → `127.0.0.1:8090`
+   - `/bitrix/oauth/callback` → `127.0.0.1:8090` по внешнему HTTPS
    - `/monitor` → `127.0.0.1:8082`
 
 > Важно: monitoring dashboard сам читает общий `.env` и использует ту же SQLite базу `MIRROR_STATE_DB_PATH`, что и основной mirror-сервис.
@@ -157,15 +160,14 @@ cp env.example .env
 TELEGRAM_BOT_TOKEN=...
 BITRIX_WEBHOOK_BASE=https://YOUR_COMPANY.bitrix24.ru/rest/1/WEBHOOK_CODE
 CHAT_MAPPINGS=[{"tg_chat_id": -1001234567890, "bitrix_dialog_id": "chat2941"}]
-BITRIX_BOT_CLIENT_ID=local.******
+BITRIX_BOT_TOKEN=отдельный_botToken_из_регистрации_imbot_v2
 ```
 
 ### Переменные для bot client id в server-side/app.py
 
 Допустимы оба имени переменной client id:
 
-- `BITRIX_CLIENT_ID`;
-- `BITRIX_BOT_CLIENT_ID`.
+- `BITRIX_BOT_TOKEN` — отдельный токен регистрации бота v2, обязательный в режиме `fetch`. При обновлении существующей установки в режиме `legacy` можно сохранить прежний `BITRIX_BOT_CLIENT_ID`.
 
 ### Переменные для monitoring dashboard
 
@@ -296,12 +298,18 @@ http://127.0.0.1:8082/monitor
 
 В репозитории уже есть шаблон `server-side/nginx`. Скопируйте его в `/etc/nginx/sites-available/bitrix-bot` и замените домен.
 
-Пример конфига:
+Для установки без TLS используйте HTTP-конфиг. Для личного зеркалирования используйте HTTPS-конфиг ниже.
 
 ```nginx
 server {
     listen 80;
     server_name bot.example.com;
+
+    location ^~ /bitrix/oauth/callback {
+        access_log off;
+        error_log /dev/null emerg;
+        return 404;
+    }
 
     location /bitrix/bot {
         proxy_pass http://127.0.0.1:8081/bitrix/bot;
@@ -378,7 +386,16 @@ limit_req_zone $binary_remote_addr zone=monitor:10m rate=10r/s;
 server {
     listen 80;
     server_name bot.example.com;
-    return 301 https://$host$request_uri;
+
+    location ^~ /bitrix/oauth/callback {
+        access_log off;
+        error_log /dev/null emerg;
+        return 404;
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
 }
 
 server {
@@ -395,14 +412,31 @@ server {
     ssl_session_tickets off;
 
     # Security headers
+    set $referrer_policy "strict-origin-when-cross-origin";
     add_header Strict-Transport-Security "max-age=63072000; includeSubDomains; preload" always;
     add_header X-Content-Type-Options    nosniff always;
     add_header X-Frame-Options           DENY always;
     add_header X-XSS-Protection          "1; mode=block" always;
-    add_header Referrer-Policy           "strict-origin-when-cross-origin" always;
+    add_header Referrer-Policy           $referrer_policy always;
     add_header Permissions-Policy        "camera=(), microphone=(), geolocation=()" always;
 
     client_max_body_size 100m;
+
+    location = /bitrix/oauth/callback {
+        access_log off;
+        error_log /dev/null emerg;
+        set $referrer_policy "no-referrer";
+        proxy_hide_header Referrer-Policy;
+        proxy_pass http://127.0.0.1:8090/bitrix/oauth/callback;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location ^~ /bitrix/oauth/callback {
+        access_log off;
+        error_log /dev/null emerg;
+        return 404;
+    }
 
     location /bitrix/bot {
         limit_req zone=webhook burst=50 nodelay;
@@ -627,6 +661,89 @@ sudo systemctl restart bitrix-telegram-mirror.service
 13. `/monitor` доступен только с разрешённых IP.
 14. при включённом bridge `http://127.0.0.1:8090/health` отвечает успешно;
 15. при включённом Telegram webhook внешний URL `https://bot.example.com/telegram/webhook` опубликован через nginx.
+
+## Личное зеркалирование (пилот)
+
+Пилот запускается в `bitrix-telegram-mirror.service`. Используйте одну копию сервиса для пилота. Личный вход работает с OAuth локального приложения, а события сотрудников поступают через `im.v2.Event.subscribe` и `im.v2.Event.get`. Для отдельного экземпляра пилота задайте `PERSONAL_ONLY=true`. Он использует только настройки Telegram и личного OAuth. В совмещённом режиме для общих групповых связок используются реквизиты основного чат-бота. [Подписка на пользовательские события](https://apidocs.bitrix24.ru/api-reference/chat-bots/chat-bots-v2/im.v2/events/event-subscribe.html)
+
+### Настройте приложение и Telegram-бота
+
+1. Выпустите действующий TLS-сертификат для публичного домена сервиса. Примените HTTPS-конфиг NGINX из установщика или из [шаблона](server-side/nginx).
+2. В Битрикс24 откройте **Ресурсы разработчика** и создайте серверное локальное приложение. В поле **Путь вашего обработчика** задайте `https://bot.example.com/bitrix/oauth/callback`. Оставьте поле **Путь для первоначальной установки** пустым и выключите **Приложение само завершает установку**. Callback принимает `GET` полного OAuth. [Установка локального приложения](https://apidocs.bitrix24.ru/settings/app-installation/local-apps/installation-master.html) · [Полный OAuth](https://apidocs.bitrix24.ru/settings/oauth/)
+3. Выдайте приложению право **Чат и уведомления** (`im`). Метод `profile` использует базовый scope. Установите приложение и дайте доступ двум сотрудникам пилота. Скопируйте `client_id` и `client_secret` из настроек установленного приложения. [Скоупы Битрикс24](https://apidocs.bitrix24.ru/api-reference/scopes/permissions.html) · [Метод profile](https://apidocs.bitrix24.ru/api-reference/common/users/profile.html)
+4. В мини-приложении **@BotFather** откройте настройки этого бота и включите **Threaded Mode** для личных чатов. Проверьте, что Bot API `getMe` возвращает `has_topics_enabled=true`. Для проверки восстановления темы разрешите сотрудникам удалять темы в личке. PTB 22.7 поддерживает создание личных тем через `createForumTopic` из Bot API 9.4. [Темы в личных чатах](https://core.telegram.org/bots/features#topics-in-private-chats) · [Журнал изменений PTB](https://docs.python-telegram-bot.org/en/v22.7/changelog.html#22-7)
+
+### Включите пилот в сервисе
+
+Установите зависимости из обновлённого `requirements.txt`. Сгенерируйте ключ Fernet в закрытом терминале и создайте каталог для базы. В ручной установке используйте пользователя и группу из unit-файла mirror-сервиса.
+
+```bash
+/opt/bitrix-bot/.venv/bin/python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'
+sudo install -d -m 0700 -o bitrix-bot -g bitrix-bot /var/lib/bitrix-bot/personal
+```
+
+Заполните `/opt/bitrix-bot/.env`. Адрес возврата должен совпадать с адресом в настройках приложения до символа. Храните `.env` с правами `0600` и сохраните ключ вместе с защищённой резервной копией конфигурации. Замена ключа делает ранее сохранённые токены нечитаемыми.
+
+```dotenv
+PERSONAL_BITRIX_PORTAL_URL=https://company.bitrix24.ru
+PERSONAL_BITRIX_CLIENT_ID=local.REPLACE_ME
+PERSONAL_BITRIX_CLIENT_SECRET=REPLACE_ME
+PERSONAL_BITRIX_REDIRECT_URI=https://bot.example.com/bitrix/oauth/callback
+PERSONAL_TOKEN_KEY=REPLACE_WITH_FERNET_KEY
+PERSONAL_STATE_DB_PATH=/var/lib/bitrix-bot/personal/mirror.sqlite3
+MIRROR_HTTP_HOST=127.0.0.1
+MIRROR_HTTP_PORT=8090
+UVICORN_LOG_LEVEL=info
+```
+
+Укажите `PERSONAL_BITRIX_OAUTH_SERVER=https://oauth.bitrix24.tech`, если портал использует этот сервер авторизации. Пустое значение выбирает `https://oauth.bitrix.info`. База по умолчанию называется `personal_mirror.sqlite3` в рабочем каталоге сервиса. При смене портала задайте новый путь к базе. При `TELEGRAM_WEBHOOK_ENABLED=false` обновления Telegram по-прежнему поступают через polling. Настройки OAuth включают внутренний HTTP-сервер автоматически.
+
+```bash
+sudo nginx -t
+sudo systemctl reload nginx
+sudo systemctl restart bitrix-telegram-mirror.service
+sudo systemctl is-active bitrix-telegram-mirror.service
+```
+
+Чтобы остановить пилот целиком, очистите пять обязательных переменных `PERSONAL_*` и `PERSONAL_BITRIX_OAUTH_SERVER`, затем перезапустите сервис. Для удаления токенов сотрудника используйте **Отключить Битрикс** в его личном чате до остановки.
+
+### Проверьте HTTPS и журналы
+
+Внешний NGINX проксирует точный путь по HTTPS. По HTTP и для вариантов пути с завершающим слешем он возвращает `404` без переадресации. На этих маршрутах выключен access log, а error log направлен в `/dev/null`, поскольку сообщение об ошибке upstream может содержать query string. При включённом пилоте `main.py` выключает access log встроенного Uvicorn и заменяет уровень `trace` на `debug`. Для своего прокси или балансировщика примените те же правила для callback.
+
+Выполните запросы с вымышленными параметрами. HTTPS-запрос без действующей попытки входа должен вернуть `400` с `Cache-Control: no-store` и `Referrer-Policy: no-referrer`. Ошибка TLS, `404` на точном HTTPS-пути или `502` требуют исправления до входа сотрудников.
+
+```bash
+since="$(date --iso-8601=seconds)"
+marker="pilot-log-probe-$(date +%s)"
+curl -sS -i "https://bot.example.com/bitrix/oauth/callback?code=${marker}-code&state=${marker}-state"
+curl -sS -i "https://bot.example.com/bitrix/oauth/callback/?code=${marker}-code&state=${marker}-state"
+curl -sS -i "http://bot.example.com/bitrix/oauth/callback?code=${marker}-code&state=${marker}-state"
+sudo journalctl -u bitrix-telegram-mirror.service -u nginx --since "$since" --no-pager | grep -F "$marker"
+sudo grep -F "$marker" /var/log/nginx/access.log /var/log/nginx/error.log
+```
+
+Ожидайте `400`, `404` и `404` соответственно. Обе проверки журналов должны дать пустой результат и код `1`. Если NGINX пишет в другие файлы, проверьте пути из действующего конфига. На отдельном пилотном стенде остановите mirror-сервис и повторите первый запрос с новым маркером. Ожидайте `502` и отсутствие маркера в журналах. После запроса запустите mirror-сервис.
+
+### Проведите приёмку на двух аккаунтах
+
+Используйте двух сотрудников одного портала, два личных чата с ботом и один общий групповой чат Битрикс24. Для входа отправьте `/start` или `/personal` в личке. Нажмите **Войти через Битрикс**, войдите под рабочим аккаунтом и нажмите **Подтвердить подключение** после проверки имени.
+
+| Действие | Что проверить |
+|---|---|
+| Подключить первого сотрудника. Из второго Telegram попробовать подключить тот же аккаунт Битрикса, затем войти под аккаунтом второго сотрудника | Первая связь сохраняется при конфликте. После входа под вторым рабочим аккаунтом активны две отдельные связи. Проверьте доставку после истечения исходного access token. |
+| Отправить личное сообщение с файлом от первого сотрудника второму | У получателя появляется тема с именем отправителя, текстом и файлом. Следующее сообщение приходит туда же. |
+| Ответить текстом через действие **Ответить** | В исходном диалоге Битрикс24 появляется ответ от имени сотрудника с нативной цитатой. В Telegram видна одна копия. Обычное сообщение в той же теме отправляется в диалог без цитаты. |
+| Ответить с файлом и подписью | Файл и подпись появляются одним сообщением от имени сотрудника в исходном диалоге без цитаты. В Telegram виден только отправленный сотрудником ответ. При отказе бот указывает имя файла. |
+| Включить одну группу у обоих сотрудников. По очереди написать в неё из Битрикса, чтобы создать обе темы, затем отправить ещё одно сообщение | Третье сообщение получают оба. Выключите группу у одного сотрудника и проверьте, что следующее сообщение получает только второй. Список групп берётся из недавних диалогов. Проверьте, что в списке есть нужные группы портала. |
+| Отправить собственное сообщение напрямую из Битрикса в диалог с активной темой | Копия приходит без звука. Собственное сообщение в новом диалоге не создаёт тему. |
+| Исправить исходный текст или подпись в Битриксе и собственный текстовый ответ в Telegram | Правки появляются в другой системе. Ответ сохраняет связь с оригиналом и автором. |
+| Перезапустить mirror-сервис при наличии событий в очереди | После запуска доставка продолжается. Уже доставленное сообщение повторно не публикуется. |
+| Отключить первую связь, отправить сообщение в Битриксе и подключить ту же пару снова | Доставка останавливается в обе стороны. После входа новые сообщения приходят в прежнюю тему. Если удалить тему, следующее входящее создаёт её заново. |
+
+Если Битрикс24 возвращает время события с точностью до секунды, сервис пропускает события из неполной секунды подключения или включения группы. Если Telegram потерял ответ на создание темы, следующее входящее сообщение может создать новую тему. В этом случае в личке может остаться пустая тема от первой попытки.
+
+Текстовый ответ использует `im.message.add` с `REPLY_ID`. Для ответа с файлом `im.v2.File.upload` отправляет фото, документ, видео или аудио вместе с подписью от имени сотрудника. Обычный текст и файлы можно отправлять прямо в связанную тему Telegram. [Сообщения](https://apidocs.bitrix24.ru/api-reference/chats/messages/) · [Загрузка файла](https://apidocs.bitrix24.ru/api-reference/chat-bots/chat-bots-v2/im.v2/files/file-upload.html)
 
 ## 13. Безопасность
 

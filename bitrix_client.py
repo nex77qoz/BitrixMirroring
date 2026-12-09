@@ -3,7 +3,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+from email.message import Message as HeaderMessage
+from pathlib import PurePosixPath
+from urllib.parse import unquote, urlsplit
 from typing import Any, Optional, cast
+
+from bitrix_events import EventContractError
 
 import httpx
 
@@ -14,6 +19,14 @@ logger = logging.getLogger("tg-bitrix-mirror")
 BITRIX_MESSAGES_PAGE_LIMIT = 50
 
 
+class BitrixAPIError(RuntimeError):
+    def __init__(self, code: str, *, delivery_rejected: bool = False):
+        self.delivery_rejected = delivery_rejected
+        self.code = code if code.replace("_", "").isalnum() else "BITRIX_API_ERROR"
+        super().__init__(self.code)
+
+
+
 class BitrixClient:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -22,6 +35,79 @@ class BitrixClient:
             proxy=settings.socks5_proxy_url,
         )
         self._request_semaphore = asyncio.Semaphore(settings.bitrix_max_concurrent_requests)
+    async def validate_bot(self) -> dict:
+        data = await self._call("imbot.v2.Bot.get", self._bot_auth())
+        bot = (data.get("result") or {}).get("bot")
+        if not isinstance(bot, dict) or bot.get("id") != self.settings.bitrix_bot_id:
+            raise ValueError("Bot registration not found for BITRIX_BOT_ID")
+        # A foreign token may receive a public, shortened Bot object without eventMode.
+        if "eventMode" not in bot:
+            raise ValueError("BITRIX_BOT_TOKEN does not prove ownership: Bot.get returned no eventMode")
+        if self.settings.bitrix_event_mode == "fetch":
+            if bot.get("type") != "supervisor" or bot.get("eventMode") != "fetch":
+                raise ValueError("Fetch requires a v2-registered supervisor bot with eventMode=fetch")
+            if bot.get("isReactionsEnabled") is not True:
+                raise ValueError("Fetch requires isReactionsEnabled=true for bot-message reactions")
+        return {key: bot.get(key) for key in ("id", "code", "type", "eventMode", "isReactionsEnabled")}
+
+    def _bot_auth(self) -> dict:
+        if not self.settings.bitrix_bot_token:
+            raise ValueError("BITRIX_BOT_TOKEN is required; CLIENT_ID is not a bot token")
+        return {"botId": self.settings.bitrix_bot_id, "botToken": self.settings.bitrix_bot_token}
+
+    async def get_bot_chat(self, dialog_id: str) -> dict:
+        data = await self._call("imbot.v2.Chat.get", {**self._bot_auth(), "dialogId": dialog_id})
+        result = data.get("result")
+        if not isinstance(result, dict) or not isinstance(result.get("chat"), dict):
+            raise EventContractError("INVALID_CHAT_RESPONSE")
+        return result
+
+    async def get_bot_members(self, dialog_id: str) -> list[dict]:
+        data = await self._call("imbot.v2.Chat.User.list", {
+            **self._bot_auth(), "dialogId": dialog_id, "limit": 200})
+        result = data.get("result")
+        if not isinstance(result, list):
+            raise EventContractError("INVALID_CHAT_MEMBERS_RESPONSE")
+        return result
+
+    async def get_events(self, *, offset: int, limit: int) -> dict:
+        data = await self._call("imbot.v2.Event.get", {
+            **self._bot_auth(), "offset": offset, "limit": limit, "withUserEvents": False})
+        result = data.get("result")
+        if not isinstance(result, dict):
+            raise EventContractError("INVALID_EVENT_RESPONSE")
+        return result
+
+    async def get_bot_message(self, message_id: int) -> dict:
+        data = await self._call("imbot.v2.Chat.Message.get", {**self._bot_auth(), "messageId": message_id})
+        result = data.get("result")
+        if not isinstance(result, dict) or not isinstance(result.get("message"), dict):
+            raise EventContractError("INVALID_MESSAGE_RESPONSE")
+        return result
+
+    async def get_bot_message_context(self, message_id: int, *, range_size: int = 1) -> dict:
+        data = await self._call("imbot.v2.Chat.Message.getContext", {
+            **self._bot_auth(), "messageId": message_id, "range": max(1, min(range_size, 50))})
+        result = data.get("result")
+        if not isinstance(result, dict) or not isinstance(result.get("messages"), list):
+            raise EventContractError("INVALID_CONTEXT_RESPONSE")
+        return result
+
+    @staticmethod
+    def snapshot_from_v2(data: dict) -> BitrixDialogSnapshot:
+        payload = data.get("message")
+        if not isinstance(payload, dict):
+            raise EventContractError("EVENT_MESSAGE_MISSING")
+        message = BitrixMessage.from_api_payload(payload)
+        if message is None:
+            raise EventContractError("EVENT_MESSAGE_ID_MISSING")
+        raw_user = data.get("user") or {}
+        user = BitrixUser.from_api_payload(raw_user) if isinstance(raw_user, dict) else None
+        # v2 supplies FILE_ID in params, not the legacy history's file directory.
+        files = {file_id: BitrixFile(file_id, f"file_{file_id}", None, None, "file", False,
+                                    message.author_id) for file_id in message.file_ids}
+        return BitrixDialogSnapshot([message], {user.user_id: user} if user else {}, files)
+
     async def close(self) -> None:
         await self._client.aclose()
 
@@ -35,11 +121,11 @@ class BitrixClient:
             fields["replyId"] = reply_id
         payload: dict[str, Any] = {
             "botId": self.settings.bitrix_bot_id,
-            "botToken": self.settings.bitrix_bot_client_id,
+            "botToken": self.settings.bitrix_bot_token,
             "dialogId": dialog_id,
             "fields": fields,
         }
-        data = await self._call("imbot.v2.Chat.Message.send", payload)
+        data = await self._call("imbot.v2.Chat.Message.send", payload, retry_safe=self.settings.bitrix_event_mode != "fetch")
         result = data.get("result")
         if not isinstance(result, dict):
             raise RuntimeError(f"Unexpected Bitrix response: {data}")
@@ -51,7 +137,7 @@ class BitrixClient:
     async def update_message(self, *, message_id: int, text: str) -> None:
         payload: dict[str, Any] = {
             "botId": self.settings.bitrix_bot_id,
-            "botToken": self.settings.bitrix_bot_client_id,
+            "botToken": self.settings.bitrix_bot_token,
             "messageId": message_id,
             "fields": {
                 "message": text,
@@ -60,14 +146,14 @@ class BitrixClient:
         }
         data = await self._call("imbot.v2.Chat.Message.update", payload)
         result = data.get("result")
-        if result is not True:
-            raise RuntimeError(f"Unexpected Bitrix response: {data}")
+        if result is not True and not (isinstance(result, dict) and result.get("result") is True):
+            raise BitrixAPIError("INVALID_BOOLEAN_RESPONSE")
 
     async def set_message_like(self, message_id: int, *, liked: bool) -> None:
         method = "imbot.v2.Chat.Message.Reaction.add" if liked else "imbot.v2.Chat.Message.Reaction.delete"
         payload: dict[str, Any] = {
             "botId": self.settings.bitrix_bot_id,
-            "botToken": self.settings.bitrix_bot_client_id,
+            "botToken": self.settings.bitrix_bot_token,
             "messageId": message_id,
             "reaction": "like",
         }
@@ -79,8 +165,8 @@ class BitrixClient:
                 return
             raise
         result = data.get("result")
-        if result is not True:
-            raise RuntimeError(f"Unexpected Bitrix response: {data}")
+        if result is not True and not (isinstance(result, dict) and result.get("result") is True):
+            raise BitrixAPIError("INVALID_BOOLEAN_RESPONSE")
 
     async def send_photo(self, *, caption: str, filename: str, content: bytes, dialog_id: str) -> int:
         encoded = base64.b64encode(content).decode("ascii")
@@ -99,11 +185,11 @@ class BitrixClient:
         }
         payload: dict[str, Any] = {
             "botId": self.settings.bitrix_bot_id,
-            "botToken": self.settings.bitrix_bot_client_id,
+            "botToken": self.settings.bitrix_bot_token,
             "dialogId": dialog_id,
             "fields": file_fields,
         }
-        data = await self._call("imbot.v2.File.upload", payload)
+        data = await self._call("imbot.v2.File.upload", payload, retry_safe=self.settings.bitrix_event_mode != "fetch")
         result = data.get("result")
         if not isinstance(result, dict):
             raise RuntimeError(f"Unexpected Bitrix response for imbot.v2.File.upload: {data}")
@@ -167,6 +253,8 @@ class BitrixClient:
         last_id: Optional[int] = None,
         limit: int = BITRIX_MESSAGES_PAGE_LIMIT,
     ) -> BitrixDialogSnapshot:
+        if self.settings.bitrix_event_mode == "fetch":
+            raise RuntimeError("User-owned history is disabled in fetch mode")
         payload: dict[str, Any] = {
             "DIALOG_ID": dialog_id,
             "LIMIT": max(1, min(limit, BITRIX_MESSAGES_PAGE_LIMIT)),
@@ -221,6 +309,28 @@ class BitrixClient:
 
         return BitrixDialogSnapshot(messages=parsed_messages, users_by_id=users_by_id, files_by_id=files_by_id)
 
+    async def download_bot_attachment(self, file_id: int) -> tuple[bytes, BitrixFile]:
+        url = await self._get_file_download_url(file_id)
+        try:
+            async with self._request_semaphore:
+                async with self._client.stream("GET", url) as response:
+                    response.raise_for_status()
+                    header = HeaderMessage()
+                    header["Content-Disposition"] = response.headers.get("Content-Disposition", "")
+                    name = header.get_filename() or unquote(PurePosixPath(urlsplit(url).path).name) or f"file_{file_id}"
+                    name = name.replace("\\", "/").rsplit("/", 1)[-1]
+                    mime = response.headers.get("Content-Type", "application/octet-stream").split(";", 1)[0]
+                    chunks = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        chunks.extend(chunk)
+                        if len(chunks) > self.settings.max_file_size_bytes:
+                            raise EventContractError("ATTACHMENT_TOO_LARGE")
+            kind = mime.split("/", 1)[0] if mime.startswith(("image/", "video/", "audio/")) else "file"
+            info = BitrixFile(file_id, name, url, mime, kind, kind == "image")
+            return bytes(chunks), info
+        except httpx.HTTPError as exc:
+            raise BitrixAPIError(type(exc).__name__) from None
+
     async def download_file(self, url: str) -> bytes:
         for attempt in range(1, self.settings.bitrix_retry_attempts + 1):
             try:
@@ -270,6 +380,10 @@ class BitrixClient:
         im.dialog.messages.get does not return REPLY_ID in params,
         but im.dialog.messages.search does.
         """
+        if self.settings.bitrix_event_mode == "fetch":
+            result = await self.get_bot_message(message_id)
+            message = BitrixMessage.from_api_payload(result["message"])
+            return message.reply_id if message else None
         chat_id_str = dialog_id.replace("chat", "")
         if not chat_id_str.isdigit():
             logger.debug("Cannot extract chat_id from dialog_id=%s for reply lookup", dialog_id)
@@ -315,7 +429,7 @@ class BitrixClient:
     async def _get_file_download_url(self, file_id: int) -> str:
         payload: dict[str, Any] = {
             "botId": self.settings.bitrix_bot_id,
-            "botToken": self.settings.bitrix_bot_client_id,
+            "botToken": self.settings.bitrix_bot_token,
             "fileId": file_id,
         }
         data = await self._call("imbot.v2.File.download", payload)
@@ -327,7 +441,7 @@ class BitrixClient:
             raise RuntimeError(f"Missing downloadUrl in imbot.v2.File.download response: {data}")
         return download_url.strip()
 
-    async def _call(self, method: str, payload: dict[str, Any]) -> dict[str, Any]:
+    async def _call(self, method: str, payload: dict[str, Any], *, retry_safe: bool = True) -> dict[str, Any]:
         url = f"{self.settings.bitrix_webhook_base}/{method}"
         delay = self.settings.bitrix_retry_base_delay_seconds
 
@@ -343,27 +457,32 @@ class BitrixClient:
                         response=response,
                     )
 
-                response.raise_for_status()
-                data = response.json()
+                try:
+                    data = response.json()
+                except ValueError:
+                    response.raise_for_status()
+                    raise BitrixAPIError("INVALID_JSON_RESPONSE") from None
+                if not isinstance(data, dict):
+                    raise BitrixAPIError("INVALID_REST_RESPONSE")
                 if "error" in data:
                     error_code = str(data.get("error") or "")
-                    if error_code.upper() in {"QUERY_LIMIT_EXCEEDED", "TEMPORARY_ERROR"}:
-                        raise RuntimeError(f"Temporary Bitrix error: {error_code}")
-                    raise RuntimeError(
-                        f"Bitrix error: {data['error']} | {data.get('error_description', '')}"
-                    )
+                    raise BitrixAPIError(error_code, delivery_rejected=True)
+                response.raise_for_status()
                 return data
             except (httpx.TimeoutException, httpx.NetworkError, httpx.ProtocolError, httpx.HTTPStatusError, RuntimeError) as exc:
                 is_last_attempt = attempt >= self.settings.bitrix_retry_attempts
                 is_retryable = self._is_retryable_exception(exc)
-                if is_last_attempt or not is_retryable:
+                if is_last_attempt or not is_retryable or not retry_safe:
+                    if isinstance(exc, httpx.HTTPError):
+                        code = f"HTTP_{exc.response.status_code}" if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
+                        raise BitrixAPIError(code) from None
                     raise
                 logger.warning(
                     "Bitrix call %s failed on attempt %s/%s: %s. Retrying in %.1fs",
                     method,
                     attempt,
                     self.settings.bitrix_retry_attempts,
-                    exc,
+                    getattr(exc, "code", type(exc).__name__),
                     delay,
                 )
                 await asyncio.sleep(delay)
@@ -390,6 +509,8 @@ class BitrixClient:
         )
 
     def _is_retryable_exception(self, exc: Exception) -> bool:
+        if isinstance(exc, BitrixAPIError):
+            return exc.code in {"QUERY_LIMIT_EXCEEDED", "TEMPORARY_ERROR"}
         if isinstance(exc, RuntimeError):
             return str(exc).startswith("Temporary Bitrix error:")
         if isinstance(exc, httpx.HTTPStatusError):

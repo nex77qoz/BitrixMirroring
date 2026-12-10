@@ -16,6 +16,9 @@ bitrix.log
 .venv/
 .roo/
 .claude/
+.codegraph/
+.opencode/
+.serena/
 docs/
 graphify-out/
 opencode.json

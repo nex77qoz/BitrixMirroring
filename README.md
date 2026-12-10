@@ -29,7 +29,6 @@
 - `install.sh` — интерактивный и конфигурируемый (`-c/--config`, `--update`, `--uninstall`) установщик для Linux (`systemd`, `nginx`, Let's Encrypt).
 - `server-side/register_bot.py` — скрипт однократной регистрации/проверки/удаления чат-бота `imbot.v2` через REST.
 - `server-side/monitor_app.py` — административная web UI для мониторинга, управления связками чатов, бэкапа/восстановления БД и настроек.
-- `DEPLOYMENT.md` — подробная инструкция по установке на сервер с `systemd` и `nginx`.
 
 ## Архитектура
 
@@ -105,8 +104,6 @@ sudo bash install.sh
 sudo bash /opt/bitrix-bot/install.sh --update
 sudo bash /opt/bitrix-bot/install.sh --uninstall
 ```
-
-Подробная инструкция по серверному развёртыванию: [`DEPLOYMENT.md`](./DEPLOYMENT.md).
 
 ---
 
@@ -243,8 +240,6 @@ uvicorn server-side.monitor_app:app --host 127.0.0.1 --port 8082
 - Для Битрикс24 → Telegram используется fetch-опрос событий (`imbot.v2.Event.get`), поэтому при отсутствии новых событий доставка происходит с интервалом `BITRIX_POLL_INTERVAL_SECONDS`.
 
 ## Production deployment
-
-Для серверной установки, `systemd` unit-файлов, настройки `nginx`, TLS и webhook URL используйте [`DEPLOYMENT.md`](./DEPLOYMENT.md).
 
 В каталоге `server-side/` находятся шаблоны и утилиты для production:
 

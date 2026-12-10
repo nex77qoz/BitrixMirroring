@@ -1,76 +1,76 @@
 # BitrixMirroring
 
-Бот и набор сервисов для двустороннего зеркалирования сообщений между **Telegram-группами** и **Битрикс24-чатами**.
+Бот и набор сервисов для двустороннего зеркалирования сообщений между **Telegram-группами** (включая темы форумов) и **чатами коробочного Битрикс24**.
 
-Проект решает практическую задачу: сотрудники могут общаться в привычном Telegram-чате, а сообщения, правки, реакции и часть вложений синхронизируются с соответствующим диалогом в Битрикс24. Bitrix-сторона работает через **Vibe API (бот-платформу Битрикс24)**: сервис опрашивает события бота через `GET /v1/bots/:botId/events` (Chatbot API 2.0 Fetch Mode) для надёжной последовательной доставки событий из Bitrix в Telegram.
+Проект позволяет сотрудникам общаться в привычном Telegram-чате, синхронизируя сообщения, редактирования, удаления, реакции и вложения с соответствующим диалогом в Битрикс24. Bitrix-сторона работает напрямую через **REST API коробочного Битрикс24** (входящий вебхук администратора + `imbot.v2.Event.get` в режиме `fetch`).
 
 ## Что умеет проект
 
-- зеркалировать сообщения **Telegram → Битрикс24**;
-- зеркалировать сообщения **Битрикс24 → Telegram**;
-- поддерживать **несколько связок чатов** одновременно;
-- синхронизировать **редактирование сообщений** из Telegram в Битрикс;
-- синхронизировать **реакции Telegram** в лайки Битрикс;
-- передавать **вложения и изображения** между системами;
+- зеркалировать сообщения **Telegram → Битрикс24** и **Битрикс24 → Telegram**;
+- поддерживать **несколько связок чатов** (включая отдельные темы Telegram-форумов) с управлением через **веб-панель мониторинга** и команды `/connect` / `/disconnect`;
+- синхронизировать **редактирование сообщений** в обе стороны и **удаление сообщений** из Битрикс24 в Telegram;
+- синхронизировать **реакции Telegram ↔ лайки Битрикс24**;
+- передавать **вложения, изображения, пересланные сообщения, ответы/цитаты, опросы, контакты и геолокацию**;
 - хранить служебное состояние в **SQLite** без сохранения полного текста переписки;
 - автоматически подавлять циклы и повторную доставку уже отражённых сообщений;
-- управлять маппингами чатов через **веб-панель мониторинга**;
-- отдельно запускать **dashboard мониторинга**.
+- управлять маппингами (включая экспорт/импорт), режимом зеркалирования, бэкапом/восстановлением и диагностикой Telegram webhook через **веб-панель мониторинга** (`/monitor`);
+- управлять установкой, обновлением, удалением и регистрацией бота через интерактивное терминальное меню (`tui.py`) и `install.sh`.
 
 ## Состав репозитория
 
-- `main.py` — точка входа основного Telegram-бота и HTTP-сервера для health-проверок.
-- `mirror_service.py` — основная логика двусторонней синхронизации, очереди отправки, fetch loop Битрикс и подавления дублей.
-- `bitrix_client.py` — клиент для вызова Битрикс REST API, отправки сообщений, обновлений, лайков и загрузки файлов.
-- `handlers.py` — обработчики Telegram-команд, обычных сообщений, редактирований и реакций.
-- `mirror_state_store.py` — SQLite-хранилище курсоров, связей между сообщениями и состояния реакций.
+- `main.py` — точка входа основного Telegram-бота и встроенного HTTP-сервера (health-check и Telegram webhook).
+- `mirror_service.py` — основная логика двусторонней синхронизации, очереди отправки, fetch loop Битрикс (`imbot.v2.Event.get`) и подавления дублей.
+- `bitrix_client.py` — клиент для вызова REST API коробочного Битрикс24 (сообщения, редактирования, лайки, файлы, события бота).
+- `handlers.py` — обработчики Telegram-команд (`/start`, `/whereami`, `/connect`, `/disconnect`, `/clear`), сообщений, редактирований и реакций.
+- `mirror_state_store.py` — SQLite-хранилище курсоров, связей между сообщениями, состояния реакций и маппингов чатов.
+- `models.py` — внутренние модели сообщений, вложений, событий и связок чатов.
 - `settings.py` — загрузка и валидация конфигурации из переменных окружения.
-- `server-side/monitor_app.py` — административная web UI для мониторинга и редактирования маппингов.
+- `tui.py` — терминальное меню управления установленным сервисом (`/opt/bitrix-bot`).
+- `install.sh` — интерактивный и конфигурируемый (`-c/--config`, `--update`, `--uninstall`) установщик для Linux (`systemd`, `nginx`, Let's Encrypt).
+- `server-side/register_bot.py` — скрипт однократной регистрации/проверки/удаления чат-бота `imbot.v2` через REST.
+- `server-side/monitor_app.py` — административная web UI для мониторинга, управления связками чатов, бэкапа/восстановления БД и настроек.
 - `DEPLOYMENT.md` — подробная инструкция по установке на сервер с `systemd` и `nginx`.
 
 ## Архитектура
 
-В типовой схеме используются три независимых процесса:
+В типовой схеме используются два независимых процесса:
 
-1. **Mirror service** — основной процесс, который:
-   - получает апдейты Telegram через polling или webhook;
-   - отправляет новые сообщения в Битрикс;
+1. **Mirror service** (`main.py` / `bitrix-telegram-mirror.service`) — основной процесс, который:
+   - получает апдейты Telegram через polling или встроенный webhook;
+   - отправляет новые сообщения, правки, реакции и файлы в Битрикс24;
    - запускает фоновый fetch loop, опрашивающий события Битрикс через REST коробки (`imbot.v2.Event.get`).
-2. **Monitoring dashboard** — HTTP endpoint и web-интерфейс для просмотра состояния сервиса, логов и управления связкой чатов.
+2. **Monitoring dashboard** (`server-side/monitor_app.py` / `bitrix-monitor.service`) — HTTP endpoint и web-интерфейс для просмотра состояния сервиса, логов, диагностики Telegram webhook, управления связками чатов и резервного копирования.
 
 ## Как это работает
 
 ### Telegram → Битрикс
 
-Когда в разрешённой Telegram-группе приходит сообщение, бот:
+Когда в связанной Telegram-группе (или теме форума) приходит сообщение, бот:
 
-1. проверяет, что чат разрешён в конфигурации;
+1. проверяет наличие активной связки чата в SQLite (`mirror_state_store.py`);
 2. отбрасывает служебные сообщения и сообщения других ботов;
-3. формирует текст с метаданными:
-   - название чата;
-   - отправитель;
-   - при необходимости — тема форума и информация об ответе;
-4. отправляет сообщение или файл в соответствующий диалог Битрикс;
+3. преобразует форматирование и rich-сообщения (пересылки, ответы, медиа, опросы, локации, контакты) и добавляет метаданные (название чата, отправитель);
+4. отправляет сообщение или файл в соответствующий диалог Битрикс24 через REST;
 5. сохраняет связь между Telegram `message_id` и Битрикс `message_id` в SQLite.
 
 ### Битрикс → Telegram
 
 Запускается единый fetch-цикл событий Битрикс:
 
-1. сервис читает последний обработанный offset событий для бота;
-2. опрашивает новые события через REST коробки (`imbot.v2.Event.get`);
-3. обрабатывает новые сообщения (ONIMBOTV2MESSAGEADD), редактирования (ONIMBOTV2MESSAGEUPDATE), удаления (ONIMBOTV2MESSAGEDELETE) и изменения реакций (ONIMBOTV2REACTIONCHANGE);
-4. последовательно сохраняет прогресс (offset) после каждого успешного события.
+1. сервис читает последний обработанный `offset` событий для бота;
+2. опрашивает новые события через `imbot.v2.Event.get`;
+3. обрабатывает новые сообщения (`ONIMBOTV2MESSAGEADD`), редактирования (`ONIMBOTV2MESSAGEUPDATE`), удаления (`ONIMBOTV2MESSAGEDELETE`) и изменения реакций (`ONIMBOTV2REACTIONCHANGE`);
+4. последовательно сохраняет прогресс (`offset`) после каждого успешного события.
 
-### Редактирования и реакции
+### Редактирования, удаления и реакции
 
-- Если пользователь редактирует сообщение в Telegram, сервис ищет связанную запись и обновляет исходное сообщение в Битрикс.
-- Если пользователь добавляет/снимает реакцию в Telegram, сервис синхронизирует это как лайк/снятие лайка в Битрикс.
-- Удаление сообщений **Telegram → Битрикс** универсально не поддерживается, потому что Telegram Bot API не даёт надёжного delete update в обычном polling-режиме.
+- Редактирование сообщения синхронизируется в обе стороны по сохранённой в SQLite связи `message_id`.
+- Реакции в Telegram синхронизируются с лайками в Битрикс24 и обратно.
+- Удаление сообщений поддерживается в направлении **Битрикс24 → Telegram** (Telegram Bot API не отправляет событие удаления в обычном режиме бота).
 
 ## Требования
 
-- Python **3.11+** рекомендуется;
+- Python **3.11+**;
 - доступ к **Telegram Bot API**;
 - доступ к **коробочному Битрикс24** — входящий вебхук администратора (`https://портал/rest/<id>/<код>/`) со скоупами `imbot, im, disk`;
 - для production-развёртывания: Linux-сервер, `systemd`, `nginx` и при необходимости TLS.
@@ -87,15 +87,9 @@ sudo python3 tui.py
 sudo python3 /opt/bitrix-bot/tui.py
 ```
 
-Выберите цифру и нажмите Enter: установка, полное удаление, обновление,
-статус systemd-сервисов, ID бота Bitrix24, маппинги чатов или удаление регистрации бота.
-Меню управляет установкой `/opt/bitrix-bot`; маппинги читает из
-`MIRROR_STATE_DB_PATH` в её `.env` (SQLite открывается только для чтения).
-Полное удаление стирает локальные данные и снимает регистрацию бота;
-отдельное удаление регистрации сохраняет локальные данные, но отключает обмен с Bitrix24.
-Ошибки операций выводятся перед возвратом в меню. Выход: `0`, Ctrl+C или Ctrl+D.
+Меню позволяет выполнить установку, полное удаление, обновление, проверку статуса `systemd`-сервисов, просмотр ID бота Битрикс24, просмотр маппингов чатов и снятие регистрации бота.
 
-Склонируйте репозиторий и запустите установщик — он сам определит URL и ветку репозитория:
+Либо запустите установщик напрямую:
 
 ```bash
 git clone https://github.com/nex77qoz/BitrixMirroring.git
@@ -103,17 +97,12 @@ cd BitrixMirroring
 sudo bash install.sh
 ```
 
-Скрипт интерактивно соберёт конфигурацию, установит python-зависимости, настроит systemd-сервисы, nginx и SSL-сертификат (Let's Encrypt).
+Скрипт интерактивно соберёт конфигурацию (или примет файл конфигурации через `-c/--config`), установит зависимости, зарегистрирует бота в Битрикс24, настроит `systemd`-сервисы, `nginx` и SSL-сертификат (Let's Encrypt).
 
-Для обновления уже установленного бота достаточно выполнить `git pull` в установленном каталоге через флаг `--update`:
+Обновление и удаление:
 
 ```bash
 sudo bash /opt/bitrix-bot/install.sh --update
-```
-
-Удаление:
-
-```bash
 sudo bash /opt/bitrix-bot/install.sh --uninstall
 ```
 
@@ -123,25 +112,18 @@ sudo bash /opt/bitrix-bot/install.sh --uninstall
 
 ### Ручная установка (локальная разработка)
 
-#### 1. Клонирование репозитория
+#### 1. Клонирование репозитория и виртуальное окружение
 
 ```bash
 git clone https://github.com/nex77qoz/BitrixMirroring.git
 cd BitrixMirroring
-```
-
-#### 2. Создание виртуального окружения
-
-```bash
 python3 -m venv .venv
 source .venv/bin/activate
 pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-#### 3. Настройка переменных окружения
-
-Скопируйте шаблон:
+#### 2. Настройка переменных окружения
 
 ```bash
 cp env.example .env
@@ -150,76 +132,59 @@ cp env.example .env
 Минимально нужно заполнить:
 
 - `TELEGRAM_BOT_TOKEN`
-- `BITRIX_WEBHOOK_URL`
-- `BITRIX_BOT_TOKEN`
-- хотя бы одну связку чатов:
-  - `CHAT_MAPPING_1`, `CHAT_MAPPING_2`, ...
-  - или `CHAT_MAPPINGS`
-  - или legacy-пару `BITRIX_DIALOG_ID` + `ALLOWED_TELEGRAM_CHAT_ID`
+- `BITRIX_WEBHOOK_URL` — входящий вебхук администратора со скоупами `imbot, im, disk`
+- `BITRIX_BOT_TOKEN` — секрет владения ботом (выдаётся при регистрации)
+- `BITRIX_BOT_ID` — числовой ID бота
 
-Бот регистрируется один раз через REST (`imbot.v2.Bot.register`, `type=supervisor`, `eventMode=fetch`) — скриптом `server-side/register_bot.py` или автоматически установщиком:
+Бот регистрируется один раз через REST (`imbot.v2.Bot.register`, `type=supervisor`, `eventMode=fetch`) скриптом `server-side/register_bot.py`:
 
 ```bash
 python3 server-side/register_bot.py "$BITRIX_WEBHOOK_URL" "" "Telegram Mirror V2"
 ```
 
-Полученный `bot_id` нужно записать в `BITRIX_BOT_ID`, а бота добавить во все зеркалируемые чаты Битрикс24.
+Полученный `BITRIX_BOT_ID` и `BITRIX_BOT_TOKEN` нужно записать в `.env`, а бота добавить во все зеркалируемые чаты Битрикс24.
 
-#### 4. Запуск основного mirror-сервиса
+#### 3. Запуск основного mirror-сервиса и дашборда
 
 ```bash
 python main.py
 ```
 
-#### 5. Проверка Telegram-команд
-
-После запуска бот отвечает на:
-
-- `/start` — проверка, что бот запущен;
-- `/whereami` — показывает `chat_id`, тип чата, название и `message_thread_id`.
-
-## Запуск дополнительных сервисов
-
-### Дэшборд мониторинг
-
-```bash
-uvicorn server-side.monitor_app:app --host 127.0.0.1 --port 8082
-```
-
-Для dashboard важно задать пароль:
+В отдельном терминале (при необходимости):
 
 ```bash
 export MONITOR_PASSWORD='change-me'
+uvicorn server-side.monitor_app:app --host 127.0.0.1 --port 8082
 ```
 
-Дополнительно можно задать:
+#### 4. Telegram-команды и привязка чатов
 
-- `MONITOR_USERNAME` — логин для Basic Auth, по умолчанию `admin`;
-- `MIRROR_STATE_DB_PATH` — путь к общей SQLite-базе состояния.
+- `/start` — проверка, что бот запущен;
+- `/whereami` — показывает `chat_id`, тип чата, название и `message_thread_id`;
+- `/connect <BitrixChatId> [Token]` — связывает текущий Telegram-чат (или тему форума) с чатом Битрикс24 (токен можно сгенерировать командой `/tg_connect` в чате Битрикса);
+- `/disconnect` — отвязывает текущий Telegram-чат от Битрикс24;
+- `/clear` — удаляет служебные ответы бота в группе.
+
+Также управлять связками чатов, экспортировать/импортировать их и делать бэкап можно через веб-панель мониторинга (`/monitor`).
 
 ## Основные переменные окружения
 
-Ниже перечислены самые важные настройки. Полный шаблон смотрите в `env.example`.
+Полный шаблон с комментариями смотрите в [`env.example`](./env.example).
 
 ### Обязательные
 
 - `TELEGRAM_BOT_TOKEN` — токен Telegram-бота.
-- `BITRIX_WEBHOOK_URL` — URL входящего вебхука портала (скоупы `imbot, im, disk`); `BITRIX_BOT_TOKEN` — секрет владения ботом (выдаёт `register_bot.py`); `BITRIX_VERIFY_SSL=false` — для самоподписанного сертификата.
-- одна из схем маппинга чатов:
-  - `CHAT_MAPPING_1=-1001234567890:chat2941`
-  - `CHAT_MAPPING_2=-1001234567891:chat2942`
-  - или `CHAT_MAPPINGS=[...]`
+- `BITRIX_WEBHOOK_URL` — URL входящего вебхука портала (`https://портал/rest/<id>/<код>/`, скоупы `imbot, im, disk`).
+- `BITRIX_BOT_TOKEN` — секрет владения ботом (выдаёт `server-side/register_bot.py`).
+- `BITRIX_BOT_ID` — числовой ID бота из `imbot.v2.Bot.register`.
 
-### Отправка в Битрикс от имени чат-бота
+### Поведение Битрикс и форматирование
 
-- `BITRIX_BOT_ID` — числовой ID бота из `imbot.v2.Bot.register` (бот привязан к `BITRIX_BOT_TOKEN`).
-- `BITRIX_MAX_UPLOAD_FILE_BYTES` — потолок загружаемого в Битрикс файла (по умолчанию 31457280 = 30 МиБ; учитывайте `post_max_size` PHP).
-
-### Форматирование сообщений
-
+- `BITRIX_VERIFY_SSL=true` (`false` — для самоподписанного сертификата портала)
+- `BITRIX_MIN_REQUEST_INTERVAL_SECONDS=0`
+- `BITRIX_BOT_NAME=Telegram Mirror V2`
 - `PREFIX_WITH_CHAT_TITLE=true`
 - `PREFIX_WITH_SENDER=true`
-- `PREFIX_WITH_TIMESTAMP=true`
 - `BITRIX_DISABLE_LINK_PREVIEW=true`
 
 ### Направления синхронизации
@@ -227,160 +192,81 @@ export MONITOR_PASSWORD='change-me'
 - `SYNC_TELEGRAM_TO_BITRIX=true`
 - `SYNC_BITRIX_TO_TELEGRAM=true`
 
-### Сеть и таймауты
+### Сеть, очереди и устойчивость к ошибкам
 
 - `REQUEST_TIMEOUT_SECONDS=20`
-- `ENABLE_SOCKS5_PROXY=false`
-- `SOCKS5_PROXY_URL=`
-
-### Polling и устойчивость к ошибкам
-
+- `ENABLE_SOCKS5_PROXY=false` / `SOCKS5_PROXY_URL=`
 - `BITRIX_POLL_INTERVAL_SECONDS=2`
 - `BITRIX_RETRY_ATTEMPTS=4`
 - `BITRIX_RETRY_BASE_DELAY_SECONDS=1`
 - `BITRIX_RETRY_MAX_DELAY_SECONDS=15`
 - `BITRIX_POLL_ERROR_BACKOFF_SECONDS=2`
 - `BITRIX_POLL_MAX_BACKOFF_SECONDS=30`
-
-### Telegram webhook
-
-- `MIRROR_HTTP_HOST=127.0.0.1`
-- `MIRROR_HTTP_PORT=8090`
-- `TELEGRAM_WEBHOOK_ENABLED=true` — переводит Telegram-бот на webhook вместо polling.
-- `TELEGRAM_WEBHOOK_PUBLIC_URL=https://bot.example.com`
-- `TELEGRAM_WEBHOOK_PATH=/telegram/webhook`
-- `TELEGRAM_WEBHOOK_SECRET=...`
-- `TELEGRAM_WEBHOOK_DROP_PENDING_UPDATES=true`
-- `TELEGRAM_WEBHOOK_STRICT_VERIFY=true` — после `setWebhook` бот сверяет реальный `getWebhookInfo().url` с ожидаемым URL и поднимает ошибку при mismatch.
-
-Monitoring dashboard также показывает:
-
-- отдельную карточку Telegram webhook: expected URL, actual URL, pending updates и последнюю ошибку Telegram API.
-
-### Производительность
-
-- `BITRIX_USER_CACHE_TTL_SECONDS=300`
 - `BITRIX_MAX_CONCURRENT_REQUESTS=5`
 - `BITRIX_SEND_QUEUE_MAXSIZE=1000`
 - `BITRIX_SEND_WORKERS=2`
 - `BITRIX_RESCAN_RECENT_MESSAGES_LIMIT=100`
 
-### Состояние и база
+### Telegram webhook
 
-- `BITRIX_CURSOR_STATE_PATH=bitrix_cursor_state.json`
+- `MIRROR_HTTP_HOST=127.0.0.1`
+- `MIRROR_HTTP_PORT=8090`
+- `TELEGRAM_WEBHOOK_ENABLED=false` (`true` — включает webhook вместо polling)
+- `TELEGRAM_WEBHOOK_PUBLIC_URL=https://bot.example.com`
+- `TELEGRAM_WEBHOOK_PATH=/telegram/webhook`
+- `TELEGRAM_WEBHOOK_SECRET=`
+- `TELEGRAM_WEBHOOK_DROP_PENDING_UPDATES=false`
+- `TELEGRAM_WEBHOOK_STRICT_VERIFY=true`
+
+### Файлы, кэш и база данных
+
+- `MAX_FILE_SIZE_BYTES=104857600` (100 МиБ)
+- `BITRIX_MAX_UPLOAD_FILE_BYTES=31457280` (30 МиБ; учитывайте `post_max_size` PHP)
+- `FILE_CACHE_DIR=` / `FILE_CACHE_MAX_BYTES=10737418240`
 - `MIRROR_STATE_DB_PATH=mirror_state.sqlite3`
-
-## Настройка маппингов чатов
-
-Поддерживаются три режима конфигурации:
-
-### Вариант 1 — рекомендуемый: `CHAT_MAPPING_N`
-
-```env
-CHAT_MAPPING_1=-1001234567890:chat2941
-CHAT_MAPPING_2=-1001234567891:chat2942
-```
-
-### Вариант 2 — JSON-массив
-
-```env
-CHAT_MAPPINGS=[{"tg_chat_id": -1001234567890, "bitrix_dialog_id": "chat2941"}]
-```
-
-### Вариант 3 — legacy single mapping
-
-```env
-BITRIX_DIALOG_ID=chat2941
-ALLOWED_TELEGRAM_CHAT_ID=-1001234567890
-```
-
-Кроме переменных окружения, дополнительные mappings могут храниться в SQLite и редактироваться через monitoring dashboard.
+- `DB_CLEANUP_MAX_AGE_SECONDS=604800` (7 дней)
 
 ## Где хранятся данные
 
 Проект хранит служебное состояние в SQLite-файле `MIRROR_STATE_DB_PATH`, включая:
 
-- связи между сообщениями Telegram и Битрикс;
-- курсоры последнего обработанного `message_id` Bitrix;
+- связи между сообщениями Telegram и Битрикс24;
+- курсоры событий и ревизии сообщений Битрикс24;
 - состояние реакций/лайков;
-- дополнительные mappings чатов, добавленные через dashboard.
-
-Это позволяет:
-
-- корректно зеркалировать редактирования;
-- избегать дублей;
-- восстанавливаться после перезапуска;
-- не держать полные тексты сообщений в собственной базе как обязательный источник данных.
+- маппинги чатов и одноразовые токены подключения.
 
 ## Ограничения и особенности
 
-- Поддерживаются только **группы** и **супергруппы** Telegram.
+- Поддерживаются **группы**, **супергруппы** и **темы форумов** Telegram.
 - Сообщения от Telegram-ботов игнорируются, чтобы избежать зацикливания.
 - Часть служебных Telegram-событий не зеркалируется.
-- Для Битрикс → Telegram используется fetch-опрос событий, поэтому доставка происходит с интервалом `BITRIX_POLL_INTERVAL_SECONDS` при отсутствии новых событий.
-- При большом количестве чатов важно корректно настроить `BITRIX_MAX_CONCURRENT_REQUESTS` и число воркеров.
+- Для Битрикс24 → Telegram используется fetch-опрос событий (`imbot.v2.Event.get`), поэтому при отсутствии новых событий доставка происходит с интервалом `BITRIX_POLL_INTERVAL_SECONDS`.
 
 ## Production deployment
 
-Для серверной установки, `systemd` unit-файлов, настройки `nginx`, TLS и webhook URL используйте отдельную инструкцию:
+Для серверной установки, `systemd` unit-файлов, настройки `nginx`, TLS и webhook URL используйте [`DEPLOYMENT.md`](./DEPLOYMENT.md).
 
-- [`DEPLOYMENT.md`](./DEPLOYMENT.md)
-
-В каталоге `server-side/` уже лежат готовые шаблоны для production:
+В каталоге `server-side/` находятся шаблоны и утилиты для production:
 
 - `bitrix-telegram-mirror.service`
 - `bitrix-monitor.service`
-- пример env-файла
-- конфигурация `nginx`
+- `bitrix-bot.env.example`
+- `nginx`
+- `register_bot.py`
+- `monitor_app.py`
 
-## Диагностика и отладка
+## Проверки и тесты
 
-Полезные действия при первом запуске:
-
-1. отправьте `/whereami` в нужный Telegram-чат и проверьте `chat_id`;
-2. убедитесь, что `bitrix_dialog_id` указан в корректном формате (`chat2941`, `sg123` и т. п.);
-3. проверьте, что SQLite-файл создаётся и доступен на запись;
-4. временно установите `LOG_LEVEL=DEBUG`, если нужна подробная трассировка;
-5. проверьте доступность Битрикс webhook и корректность прав у входящего webhook.
-
-## Команды разработки
-
-Установка зависимостей:
+Установка dev-зависимостей:
 
 ```bash
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 ```
 
-Запуск основного сервиса:
+Запуск линтера, проверки типов и тестов (как в `.github/workflows/ci.yml`):
 
 ```bash
-python main.py
-```
-
-Запуск webhook:
-
-```bash
-uvicorn server-side.app:app --reload --port 8081
-```
-
-Запуск dashboard:
-
-```bash
-uvicorn server-side.monitor_app:app --reload --port 8082
-```
-
-## Tests
-
-The repository includes a `unittest` test suite in `tests/`.
-
-Run all tests:
-
-```bash
-python -m unittest discover -s tests -v
-```
-
-Run a single module:
-
-```bash
-python -m unittest tests.test_main_http -v
+ruff check .
+mypy --ignore-missing-imports --check-untyped-defs .
+pytest tests/ -v
 ```

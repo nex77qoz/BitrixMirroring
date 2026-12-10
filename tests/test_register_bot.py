@@ -76,7 +76,7 @@ def test_retry_recovers_token_after_post_registration_failure(monkeypatch, tmp_p
         if method == "imbot.v2.Bot.get":
             assert body["botToken"] == tokens[0]
             return (200, {"result": {"bot": {"id": 42}}}) if bot_ready else (403, {"error": "ACCESS_DENIED"})
-        pytest.fail(f"Unexpected method: {method}")
+        raise AssertionError(f"Unexpected method: {method}")
 
     monkeypatch.setattr(register_bot, "rest_call", rest_call)
     with pytest.raises(SystemExit, match="1"):
